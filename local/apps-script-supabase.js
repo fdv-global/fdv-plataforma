@@ -323,6 +323,30 @@ function normalizarCelular(v) {
   return d.length >= 8 ? d : '';
 }
 
+/**
+ * Renda da Formação vem como "faixa  profissão" (2+ espaços entre as partes).
+ *  - sem 2 espaços seguidos → renda fica como está
+ *  - com 2+ espaços → renda = só o trecho antes deles
+ *  - o resto é descartado da renda; restoIgualProfissao indica se ele bate com
+ *    a profissão (sem acento, sem diferença de maiúscula). O texto bruto
+ *    continua inteiro em observacoes como rendaBruta.
+ */
+function separarRendaFormacao(bruta, profissao) {
+  var m = String(bruta || '').match(/^([\s\S]*?\S)[ \u00A0\t]{2,}([\s\S]*)$/);
+  if (!m) return { renda: bruta, resto: '', restoIgualProfissao: false };
+  var resto = m[2].trim();
+  return {
+    renda: m[1].trim(),
+    resto: resto,
+    restoIgualProfissao: resto !== '' && textoComparavel(resto) === textoComparavel(profissao),
+  };
+}
+
+/** Sem acento, minúsculo, espaços colapsados — só para comparação. */
+function textoComparavel(s) {
+  return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 /** Se o instagram parece e-mail e o e-mail está vazio, move pro e-mail. */
 function ajustarContato(lead) {
   if (!lead.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.instagram || '')) {
@@ -351,10 +375,11 @@ function buildLeadFormacao(row, cols, fonte) {
   if (get(cols.tempoConhece2)) obsLines.push('Tempo que conhece (2): '  + get(cols.tempoConhece2));
   if (get(cols.deOnde))        obsLines.push('De onde conhece: '        + get(cols.deOnde));
   if (get(cols.origem2))       obsLines.push('ORIGEM2: '                + get(cols.origem2));
-  // A renda da Formação às vezes vem com texto de profissão colado
-  // ("Até R$1.500  Sou farmacêutica..."). Só 1 amostra — não tentamos separar:
-  // o valor bruto fica aqui e em renda, sem limpeza.
+  // A renda da Formação vem como "faixa  profissão" (2+ espaços entre as
+  // partes). O texto bruto fica sempre aqui; o campo renda recebe só a faixa
+  // (ver separarRendaFormacao).
   if (get(cols.renda))         obsLines.push('rendaBruta: '             + get(cols.renda));
+  var rendaSep = separarRendaFormacao(get(cols.renda), get(cols.profissao));
 
   // Status "Inválido"/"Não Qualificado" entra normalmente como aguardando;
   // o texto original fica em statusFormulario.
@@ -364,7 +389,7 @@ function buildLeadFormacao(row, cols, fonte) {
     email:        get(cols.email),
     instagram:    get(cols.instagram),
     profissao:    get(cols.profissao),
-    renda:        get(cols.renda),
+    renda:        rendaSep.renda,
     origem:       get(cols.origem) || fonte,
     status:       'aguardando',
     datachegada:  Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'),
@@ -603,6 +628,19 @@ function backfillSessaoIndividual() {
   Logger.log('=== BACKFILL SESSÃO INDIVIDUAL CONCLUÍDO ===');
 }
 
+/**
+ * Simulação do backfillSessaoIndividual() — não grava nada. Mesmas contagens
+ * dos outros dry, por tipo de flag, mais a contagem à parte de linhas sem
+ * celular nem e-mail na aba toda. Sem dado de lead.
+ */
+function backfillSessaoIndividualDry() {
+  Logger.log('=== BACKFILL SESSÃO INDIVIDUAL (dry) INICIADO ===');
+  var existing = fetchExistingContacts();
+  Logger.log('Contatos já no Supabase: ' + existing.count);
+  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing, true);
+  Logger.log('=== BACKFILL SESSÃO INDIVIDUAL (dry) CONCLUÍDO ===');
+}
+
 function backfillFormacao() {
   if (!flagsMigradas()) { Logger.log('Rode migrarFlags() antes — Formação usa a flag nova (X).'); return; }
   Logger.log('=== BACKFILL FORMAÇÃO INICIADO ===');
@@ -662,11 +700,16 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
   // Contagens do modo dry, por tipo de flag
   var dc = {};
   ['❌', 'vazia', 'outro'].forEach(function (k) { dc[k] = { total: 0, inseririam: 0, jaExistem: 0, semData: 0, semContato: 0 }; });
+  var semContatoAbaToda = 0;   // dry: linhas sem celular nem e-mail, qualquer flag/data
 
   var data = sheet.getRange(2, 1, lastRow - 1, flagColIdx).getValues();
 
   data.forEach(function (row, i) {
     var rowNumber = i + 2;
+    if (dry) {
+      var l0 = builder(row, cols, fonte);
+      if (!normalizarCelular(l0.celular) && !String(l0.email || '').trim()) semContatoAbaToda++;
+    }
     var flag = String(row[flagColIdx - 1]).trim();
     if (flag === CONFIG.FLAG_OK) { jaFlag++; return; }
     var t = dry ? dc[flag === CONFIG.FLAG_ERR ? '❌' : (flag === '' ? 'vazia' : 'outro')] : null;
@@ -719,7 +762,8 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
   });
 
   if (dry) {
-    Logger.log(sheetName + ' (dry, flag ' + flagCol + '): ' + jaFlag + ' já com ✅ (ignoradas)');
+    Logger.log(sheetName + ' (dry, flag ' + flagCol + '): ' + jaFlag + ' já com ✅ (ignoradas) | '
+      + semContatoAbaToda + ' linhas sem celular nem e-mail na aba toda (qualquer flag/data)');
     ['❌', 'vazia', 'outro'].forEach(function (k) {
       var x = dc[k];
       Logger.log('   flag ' + k + ': ' + x.total + ' linhas | ' + x.inseririam + ' seriam inseridas | '
@@ -756,7 +800,12 @@ function previewUltimas(builder, sheetName, cols, fonte, flagCol, n) {
       ? Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd')
       : '(SEM DATA VÁLIDA — seria PULADA no backfill)';
     var out = { linha: first + i, flag: String(row[flagColIdx - 1]).trim(), lead: lead };
-    if (cols === CONFIG.FORMACAO_COLUMNS) out.rendaBruta = lerCelula(row, cols.renda);
+    if (cols === CONFIG.FORMACAO_COLUMNS) {
+      out.rendaBruta = lerCelula(row, cols.renda);
+      var sep = separarRendaFormacao(out.rendaBruta, lerCelula(row, cols.profissao));
+      out.rendaSeparada = sep.resto === '' ? 'não (sem 2 espaços seguidos)'
+        : (sep.restoIgualProfissao ? 'sim — resto igual à profissão, descartado' : 'sim — resto DIFERENTE da profissão, só em rendaBruta');
+    }
     Logger.log(JSON.stringify(out, null, 2));
   });
 }
@@ -773,6 +822,8 @@ function previewWebnario() { previewUltimas(buildLeadQualificacao, 'Webnário', 
  *   profissao, renda, observacoes
  *   + (Formação) utm_campaign, utm_medium, utm_content, utm_source
  * Nunca mexe em status, datachegada, closer nem etapa.
+ * Na Formação a renda passa pela mesma separação do sync (buildLeadFormacao →
+ * separarRendaFormacao); o bruto vai em observacoes como rendaBruta.
  * Só entram no PATCH os campos cujo valor muda; lead sem mudança é pulado.
  *
  * Proteções:
@@ -1278,6 +1329,7 @@ function testConnection() {
 //       9.4. "previewSessaoMapeamento" / "previewFormacao" /
 //            "previewSessaoIndividual" — confere as 3 últimas linhas
 //       9.5. "backfillAbasNovasDry" (contagens, não grava); depois
+//            "backfillSessaoIndividualDry"; depois
 //            "backfillFormacao" / "backfillSessaoIndividual" — linhas sem ✅
 //            entram com a data da coluna Data
 //       9.6. Preencher CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO e
