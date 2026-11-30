@@ -613,14 +613,40 @@ function backfillFormacao() {
 }
 
 /**
+ * Simulação de backfillLeadsQualificacao() (Sessão de Mapeamento + Webnário)
+ * e backfillFormacao() — não grava nada no Supabase nem na planilha.
+ * Por aba e por tipo de flag (❌ / vazia / outro valor — todas são processadas
+ * pelo backfill de verdade): quantas seriam inseridas, puladas por já existirem
+ * no Supabase, sem data e sem contato. Só contagens, sem dado de lead.
+ * Antes de migrarFlags() as colunas V (Sessão) e X (Formação) ainda não têm as
+ * flags copiadas — os números de "vazia" ficam inflados; o log avisa.
+ */
+function backfillAbasNovasDry() {
+  Logger.log('=== BACKFILL ABAS NOVAS (dry) INICIADO ===');
+  if (!flagsMigradas()) {
+    Logger.log('⚠️ migrarFlags() ainda não rodou — Sessão de Mapeamento (V) e Formação (X) contam como vazias linhas que ainda vão receber ✅/❌ na migração.');
+  }
+  var existing = fetchExistingContacts();
+  Logger.log('Contatos já no Supabase: ' + existing.count);
+
+  // Mesma ordem e mesmo "existing" compartilhado das execuções reais
+  backfillSheetCom(buildLeadQualificacao, 'Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 'Sessão de Mapeamento', existing, true);
+  backfillSheetCom(buildLeadQualificacao, 'Webnário', CONFIG.WEBNARIO_COLUMNS, CONFIG.FLAG_COLUMN_WEBNARIO, 'Webnário', existing, true);
+  backfillSheetCom(buildLeadFormacao, 'Formação', CONFIG.FORMACAO_COLUMNS, CONFIG.FLAG_COLUMN_FORMACAO, 'Formação', existing, true);
+
+  Logger.log('=== BACKFILL ABAS NOVAS (dry) CONCLUÍDO ===');
+}
+
+/**
  * Percorre a aba desde a linha 2 e insere no Supabase os leads ausentes,
  * usando a coluna Data de cada linha como datachegada (nunca a data de hoje).
  *  - linha com ✅ na flag → pula
  *  - linha sem data válida → pula e loga o número da linha
  *  - dedup por celular normalizado ou e-mail (minúsculo) contra o Supabase
  *    e contra as linhas já inseridas nesta execução
+ * dry=true: não grava nada; loga só contagens por tipo de flag.
  */
-function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
+function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dry) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
@@ -633,6 +659,9 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
 
   var flagColIdx = columnLetterToIndex(flagCol);
   var inserted = 0, jaFlag = 0, duplicados = 0, semContato = 0, semData = 0, erros = 0;
+  // Contagens do modo dry, por tipo de flag
+  var dc = {};
+  ['❌', 'vazia', 'outro'].forEach(function (k) { dc[k] = { total: 0, inseririam: 0, jaExistem: 0, semData: 0, semContato: 0 }; });
 
   var data = sheet.getRange(2, 1, lastRow - 1, flagColIdx).getValues();
 
@@ -640,9 +669,12 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
     var rowNumber = i + 2;
     var flag = String(row[flagColIdx - 1]).trim();
     if (flag === CONFIG.FLAG_OK) { jaFlag++; return; }
+    var t = dry ? dc[flag === CONFIG.FLAG_ERR ? '❌' : (flag === '' ? 'vazia' : 'outro')] : null;
+    if (t) t.total++;
 
     var rowDate = parseDataCelula(row[cols.data - 1]);
     if (!rowDate) {
+      if (t) { t.semData++; return; }
       Logger.log('Linha ' + rowNumber + ' de "' + sheetName + '" sem data válida na coluna Data — pulando.');
       semData++;
       return;
@@ -652,14 +684,24 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
     var cel = normalizarCelular(lead.celular);
     var email = String(lead.email || '').trim().toLowerCase();
 
-    if (!cel && !email) { semContato++; return; }
+    if (!cel && !email) { if (t) t.semContato++; else semContato++; return; }
 
-    var flagCell = sheet.getRange(rowNumber, flagColIdx);
     if ((cel && existing.phonesNorm[cel]) || (email && existing.emailsNorm[email])) {
-      flagCell.setValue(CONFIG.FLAG_OK);
+      if (t) { t.jaExistem++; return; }
+      sheet.getRange(rowNumber, flagColIdx).setValue(CONFIG.FLAG_OK);
       duplicados++;
       return;
     }
+
+    if (t) {
+      // conta como inserida e reserva o contato, igual à execução real
+      t.inseririam++;
+      if (cel) existing.phonesNorm[cel] = true;
+      if (email) existing.emailsNorm[email] = true;
+      return;
+    }
+
+    var flagCell = sheet.getRange(rowNumber, flagColIdx);
 
     lead.datachegada = Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
 
@@ -675,6 +717,16 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
       erros++;
     }
   });
+
+  if (dry) {
+    Logger.log(sheetName + ' (dry, flag ' + flagCol + '): ' + jaFlag + ' já com ✅ (ignoradas)');
+    ['❌', 'vazia', 'outro'].forEach(function (k) {
+      var x = dc[k];
+      Logger.log('   flag ' + k + ': ' + x.total + ' linhas | ' + x.inseririam + ' seriam inseridas | '
+        + x.jaExistem + ' puladas por já existirem no Supabase | ' + x.semData + ' sem data | ' + x.semContato + ' sem contato');
+    });
+    return;
+  }
 
   Logger.log(sheetName + ': ' + inserted + ' inseridos | ' + duplicados + ' já no Supabase (flag ✅) | '
     + jaFlag + ' já com ✅ | ' + semData + ' sem data válida | ' + semContato + ' sem celular/e-mail | ' + erros + ' erros');
@@ -1225,7 +1277,8 @@ function testConnection() {
 //            duas abas no syncLeads()
 //       9.4. "previewSessaoMapeamento" / "previewFormacao" /
 //            "previewSessaoIndividual" — confere as 3 últimas linhas
-//       9.5. "backfillFormacao" / "backfillSessaoIndividual" — linhas sem ✅
+//       9.5. "backfillAbasNovasDry" (contagens, não grava); depois
+//            "backfillFormacao" / "backfillSessaoIndividual" — linhas sem ✅
 //            entram com a data da coluna Data
 //       9.6. Preencher CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO e
 //            CONFIG.REPARO_CORTE_FORMACAO → "repararLeadsRemapeadosDry";
