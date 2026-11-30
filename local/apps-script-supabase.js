@@ -122,9 +122,11 @@ var CONFIG = {
   // Data de corte para o backfill de Iscas/Respondi (inclusive)
   BACKFILL_FROM: new Date(2026, 4, 25), // 25 de maio de 2026 — data de corte do reset
 
-  // Data de corte para repararLeadsRemapeadosDry()/Real() — preencher antes de
-  // rodar, ex.: '17/11/2026'. Enquanto null, os dois wrappers recusam rodar.
-  REPARO_DATA_CORTE: null,
+  // Datas de corte (por aba) para repararLeadsRemapeadosDry()/Real() — preencher
+  // antes de rodar, ex.: '17/11/2026'. Enquanto qualquer uma for null, os dois
+  // wrappers recusam rodar.
+  REPARO_CORTE_SESSAO_MAPEAMENTO: null,
+  REPARO_CORTE_FORMACAO: null,
 
   // Propriedade do script gravada por migrarFlags(). Enquanto não existir,
   // syncLeads() NÃO processa Formação nem Sessão de Mapeamento (a coluna de
@@ -438,17 +440,24 @@ function buildLeadQualificacao(row, cols, fonte) {
  * Copia ✅/❌ da coluna de flag antiga para a nova:
  *   Sessão de Mapeamento: T (20) → V (22)
  *   Formação:             U (21) → X (24)
- * Só copia onde a antiga é exatamente ✅ ou ❌ e a nova está vazia.
- * Não apaga nada. Loga só contagens. No fim grava a propriedade que libera
- * Formação e Sessão de Mapeamento no syncLeads().
+ * Só copia onde a antiga é exatamente ✅ ou ❌ E a célula de destino está
+ * vazia. Destino que já tem qualquer valor (inclusive ✅/❌ gravados por outra
+ * versão do script) nunca é sobrescrito. Escreve célula a célula — só as
+ * células copiadas são tocadas. Loga só contagens. No fim grava a propriedade
+ * que libera Formação e Sessão de Mapeamento no syncLeads().
+ * Rode migrarFlagsDry() antes para ver as contagens sem gravar nada.
  */
-function migrarFlags() {
+function migrarFlags() { migrarFlagsCore(false); }
+function migrarFlagsDry() { migrarFlagsCore(true); }
+
+function migrarFlagsCore(dry) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var abas = [
     { nome: 'Sessão de Mapeamento', antiga: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO_ANTIGA, nova: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO },
     { nome: 'Formação', antiga: CONFIG.FLAG_COLUMN_FORMACAO_ANTIGA, nova: CONFIG.FLAG_COLUMN_FORMACAO },
   ];
   var tudoOk = true;
+  Logger.log('=== MIGRAR FLAGS (' + (dry ? 'dry — nada é gravado' : 'real') + ') ===');
 
   abas.forEach(function (a) {
     var sheet = ss.getSheetByName(a.nome);
@@ -457,24 +466,38 @@ function migrarFlags() {
     if (lastRow < 2) { Logger.log(a.nome + ': sem linhas.'); return; }
 
     var n = lastRow - 1;
+    var novaIdx = columnLetterToIndex(a.nova);
     var velhas = sheet.getRange(2, columnLetterToIndex(a.antiga), n, 1).getValues();
-    var novoRange = sheet.getRange(2, columnLetterToIndex(a.nova), n, 1);
-    var novas = novoRange.getValues();
+    var novas = sheet.getRange(2, novaIdx, n, 1).getValues();
 
-    var copiadasOk = 0, copiadasErr = 0, novaJaPreenchida = 0, antigaSemFlag = 0;
+    var copiar = [];   // { linha, valor }
+    var copiaOk = 0, copiaErr = 0, puladaJaTemValor = 0, conflitos = 0, mesmoValor = 0, antigaSemFlag = 0;
     for (var i = 0; i < n; i++) {
       var v = String(velhas[i][0]).trim();
       if (v !== CONFIG.FLAG_OK && v !== CONFIG.FLAG_ERR) { antigaSemFlag++; continue; }
-      if (String(novas[i][0]).trim() !== '') { novaJaPreenchida++; continue; }
-      novas[i][0] = v;
-      if (v === CONFIG.FLAG_OK) copiadasOk++; else copiadasErr++;
+      var destino = String(novas[i][0]).trim();
+      if (destino !== '') {
+        puladaJaTemValor++;
+        if (destino === v) mesmoValor++;
+        else if (destino === CONFIG.FLAG_OK || destino === CONFIG.FLAG_ERR) conflitos++;
+        continue;
+      }
+      copiar.push({ linha: i + 2, valor: v });
+      if (v === CONFIG.FLAG_OK) copiaOk++; else copiaErr++;
     }
-    if (copiadasOk + copiadasErr > 0) novoRange.setValues(novas);
 
-    Logger.log(a.nome + ' (' + a.antiga + '→' + a.nova + '): ' + n + ' linhas | copiadas ✅ ' + copiadasOk
-      + ', ❌ ' + copiadasErr + ' | nova já preenchida ' + novaJaPreenchida
-      + ' | antiga sem ✅/❌ ' + antigaSemFlag);
+    if (!dry) {
+      copiar.forEach(function (c) { sheet.getRange(c.linha, novaIdx).setValue(c.valor); });
+    }
+
+    Logger.log(a.nome + ' (' + a.antiga + '→' + a.nova + '): ' + n + ' linhas | '
+      + (dry ? 'seriam copiadas' : 'copiadas') + ' ' + copiar.length + ' (✅ ' + copiaOk + ', ❌ ' + copiaErr + ')'
+      + ' | puladas por já ter valor no destino ' + puladaJaTemValor
+      + ' (mesmo valor ' + mesmoValor + ', conflito ✅↔❌ ' + conflitos + ', outro valor ' + (puladaJaTemValor - mesmoValor - conflitos) + ')'
+      + ' | origem sem ✅/❌ ' + antigaSemFlag);
   });
+
+  if (dry) { Logger.log('Dry: nenhuma célula gravada, propriedade não alterada.'); return; }
 
   SpreadsheetApp.flush();
   if (tudoOk) {
@@ -680,35 +703,39 @@ function previewWebnario() { previewUltimas(buildLeadQualificacao, 'Webnário', 
 
 // ─── REPARO DOS LEADS GRAVADOS COM O CABEÇALHO VELHO ────────────────
 /**
- * Para as linhas de Sessão de Mapeamento e Formação com Data >= dataCorte,
+ * Para as linhas de Sessão de Mapeamento e Formação com Data >= corte da aba,
  * acha o lead no Supabase pelo celular normalizado e atualiza SÓ:
  *   profissao, renda, observacoes
  *   + (Formação) utm_campaign, utm_medium, utm_content, utm_source
  * Nunca mexe em status, datachegada, closer nem etapa.
+ * Só entram no PATCH os campos cujo valor muda; lead sem mudança é pulado.
  *
  * Proteções:
  *  - celular com mais de um lead no Supabase → pula (conta como ambíguo)
  *  - observacoes só é sobrescrito se estiver vazio ou idêntico ao que o
  *    trigger gerou com o cabeçalho velho; se foi editado no app, é
- *    preservado (conta em "obs preservada") e os demais campos são atualizados
+ *    preservado (conta em "obs preservada") e os demais campos seguem
  *
- * modo: 'dry' (só loga contagens) | 'real' (faz PATCH)
- * dataCorte: Date, 'dd/mm/aaaa' ou 'aaaa-mm-dd'
+ * modo: 'dry' (só loga contagens, por aba e por semana) | 'real' (faz PATCH)
+ * corteSessaoMapeamento / corteFormacao: Date, 'dd/mm/aaaa' ou 'aaaa-mm-dd'
  * Pelo editor não dá pra passar argumento: use repararLeadsRemapeadosDry()/Real()
- * com CONFIG.REPARO_DATA_CORTE preenchido.
+ * com CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO e CONFIG.REPARO_CORTE_FORMACAO preenchidos.
  */
-function repararLeadsRemapeados(modo, dataCorte) {
+function repararLeadsRemapeados(modo, corteSessaoMapeamento, corteFormacao) {
   if (modo !== 'dry' && modo !== 'real') throw new Error("modo deve ser 'dry' ou 'real'");
-  var corte = parseDataCorte(dataCorte);
-  if (!corte) throw new Error('dataCorte inválida: ' + dataCorte);
+  var corteSM = parseDataCorte(corteSessaoMapeamento);
+  var corteF = parseDataCorte(corteFormacao);
+  if (!corteSM) throw new Error('corte da Sessão de Mapeamento inválido: ' + corteSessaoMapeamento);
+  if (!corteF) throw new Error('corte da Formação inválido: ' + corteFormacao);
 
-  Logger.log('=== REPARO (' + modo + ') — linhas com Data >= ' + Utilities.formatDate(corte, Session.getScriptTimeZone(), 'dd/MM/yyyy') + ' ===');
+  var tz = Session.getScriptTimeZone();
+  Logger.log('=== REPARO (' + modo + ') ===');
   var porCelular = fetchLeadsPorCelular();
 
   var abas = [
-    { nome: 'Sessão de Mapeamento', cols: CONFIG.SESSAO_MAPEAMENTO_COLUMNS, builder: buildLeadQualificacao,
+    { nome: 'Sessão de Mapeamento', corte: corteSM, cols: CONFIG.SESSAO_MAPEAMENTO_COLUMNS, builder: buildLeadQualificacao,
       obsAntiga: function (row) { return obsAntigaSessaoMapeamento(row, CONFIG.SESSAO_MAPEAMENTO_COLUMNS_ANTIGO); }, utm: false },
-    { nome: 'Formação', cols: CONFIG.FORMACAO_COLUMNS, builder: buildLeadFormacao,
+    { nome: 'Formação', corte: corteF, cols: CONFIG.FORMACAO_COLUMNS, builder: buildLeadFormacao,
       obsAntiga: function (row) { return obsAntigaFormacao(row, CONFIG.FORMACAO_COLUMNS_ANTIGO); }, utm: true },
   ];
 
@@ -719,13 +746,14 @@ function repararLeadsRemapeados(modo, dataCorte) {
     var lastRow = sheet.getLastRow();
     if (lastRow < 2) return;
 
-    var c = { noCorte: 0, semData: 0, semCelular: 0, semMatch: 0, ambiguos: 0, atualizaveis: 0, obsPreservada: 0, patchOk: 0, patchErro: 0 };
+    var c = { noCorte: 0, semData: 0, semCelular: 0, semMatch: 0, ambiguos: 0, mudariam: 0, semMudanca: 0, obsPreservada: 0, patchOk: 0, patchErro: 0 };
+    var porSemana = {};   // 'aaaa-mm-dd' (segunda-feira) → linhas que mudariam
     var data = sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), 22)).getValues();
 
     data.forEach(function (row) {
       var d = parseDataCelula(row[a.cols.data - 1]);
       if (!d) { c.semData++; return; }
-      if (d < corte) return;
+      if (d < a.corte) return;
       c.noCorte++;
 
       var lead = a.builder(row, a.cols, a.nome);
@@ -736,30 +764,43 @@ function repararLeadsRemapeados(modo, dataCorte) {
       if (matches.length > 1) { c.ambiguos++; return; }
 
       var alvo = matches[0];
-      var patch = { profissao: lead.profissao, renda: lead.renda };
+      var novo = { profissao: lead.profissao, renda: lead.renda };
       if (a.utm) {
-        patch.utm_campaign = lead.utm_campaign;
-        patch.utm_medium = lead.utm_medium;
-        patch.utm_content = lead.utm_content;
-        patch.utm_source = lead.utm_source;
+        novo.utm_campaign = lead.utm_campaign;
+        novo.utm_medium = lead.utm_medium;
+        novo.utm_content = lead.utm_content;
+        novo.utm_source = lead.utm_source;
       }
       var obsAtual = alvo.observacoes == null ? '' : String(alvo.observacoes);
       if (obsAtual === '' || obsAtual === (a.obsAntiga(row) || '')) {
-        patch.observacoes = lead.observacoes;
+        novo.observacoes = lead.observacoes;
       } else {
         c.obsPreservada++;
       }
-      c.atualizaveis++;
+
+      var patch = {};
+      Object.keys(novo).forEach(function (k) {
+        if (normVazio(novo[k]) !== normVazio(alvo[k])) patch[k] = novo[k];
+      });
+      if (Object.keys(patch).length === 0) { c.semMudanca++; return; }
+
+      c.mudariam++;
+      var semana = Utilities.formatDate(inicioSemana(d), tz, 'yyyy-MM-dd');
+      porSemana[semana] = (porSemana[semana] || 0) + 1;
 
       if (modo === 'real') {
         if (patchLead(alvo.id, patch)) c.patchOk++; else c.patchErro++;
       }
     });
 
-    Logger.log(a.nome + ': ' + c.noCorte + ' linhas no corte | ' + c.atualizaveis + ' leads atualizáveis'
-      + ' (obs preservada em ' + c.obsPreservada + ') | ' + c.semMatch + ' sem lead | ' + c.ambiguos + ' celular ambíguo | '
+    Logger.log(a.nome + ' (corte ' + Utilities.formatDate(a.corte, tz, 'dd/MM/yyyy') + '): '
+      + c.noCorte + ' linhas no corte | ' + c.mudariam + ' mudariam | ' + c.semMudanca + ' já corretas'
+      + ' | obs preservada em ' + c.obsPreservada + ' | ' + c.semMatch + ' sem lead | ' + c.ambiguos + ' celular ambíguo | '
       + c.semCelular + ' sem celular | ' + c.semData + ' linhas sem data válida (aba toda)'
       + (modo === 'real' ? ' | PATCH ok ' + c.patchOk + ', erro ' + c.patchErro : ''));
+    Object.keys(porSemana).sort().forEach(function (s) {
+      Logger.log('   semana de ' + s + ': ' + porSemana[s] + ' linhas mudariam');
+    });
   });
 
   Logger.log('=== REPARO (' + modo + ') CONCLUÍDO ===');
@@ -768,8 +809,20 @@ function repararLeadsRemapeados(modo, dataCorte) {
 function repararLeadsRemapeadosDry() { repararComConfig('dry'); }
 function repararLeadsRemapeadosReal() { repararComConfig('real'); }
 function repararComConfig(modo) {
-  if (!CONFIG.REPARO_DATA_CORTE) { Logger.log('Preencha CONFIG.REPARO_DATA_CORTE (ex.: "17/11/2026") antes.'); return; }
-  repararLeadsRemapeados(modo, CONFIG.REPARO_DATA_CORTE);
+  if (!CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO || !CONFIG.REPARO_CORTE_FORMACAO) {
+    Logger.log('Preencha CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO e CONFIG.REPARO_CORTE_FORMACAO (ex.: "17/11/2026") antes.');
+    return;
+  }
+  repararLeadsRemapeados(modo, CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO, CONFIG.REPARO_CORTE_FORMACAO);
+}
+
+function normVazio(v) { return v === null || v === undefined ? '' : String(v); }
+
+/** Segunda-feira (00:00) da semana da data. */
+function inicioSemana(d) {
+  var x = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  x.setDate(x.getDate() - ((x.getDay() + 6) % 7));
+  return x;
 }
 
 function parseDataCorte(v) {
@@ -804,14 +857,14 @@ function obsAntigaFormacao(row, cols) {
   return obsLines.length > 0 ? obsLines.join('\n') : null;
 }
 
-/** Mapa celular normalizado → [{id, observacoes}] de todos os leads do Supabase. */
+/** Mapa celular normalizado → [lead com os campos que o reparo compara] de todos os leads do Supabase. */
 function fetchLeadsPorCelular() {
   var mapa = {};
   var offset = 0;
   var batch = 1000;
   while (true) {
     var url = CONFIG.SUPABASE.url + '/rest/v1/' + CONFIG.SUPABASE.table
-      + '?select=id,celular,observacoes&order=id.asc&limit=' + batch + '&offset=' + offset;
+      + '?select=id,celular,observacoes,profissao,renda,utm_campaign,utm_medium,utm_content,utm_source&order=id.asc&limit=' + batch + '&offset=' + offset;
     var resp = UrlFetchApp.fetch(url, {
       method: 'get',
       headers: { 'apikey': CONFIG.SUPABASE.key, 'Authorization': 'Bearer ' + CONFIG.SUPABASE.key },
@@ -823,7 +876,7 @@ function fetchLeadsPorCelular() {
     rows.forEach(function (r) {
       var cel = normalizarCelular(r.celular);
       if (!cel) return;
-      (mapa[cel] = mapa[cel] || []).push({ id: r.id, observacoes: r.observacoes });
+      (mapa[cel] = mapa[cel] || []).push(r);
     });
     if (rows.length < batch) break;
     offset += batch;
@@ -1110,13 +1163,16 @@ function testConnection() {
 //     Ordem sugerida:
 //       9.1. "deleteTimeTrigger" (evita o trigger rodar no meio do processo)
 //       9.2. "diagnosticoAbas" — confere cabeçalhos e contagem de flags
-//       9.3. "migrarFlags" — copia ✅/❌ de T→V (Sessão) e U→X (Formação)
-//            e libera as duas abas no syncLeads()
+//       9.3. "migrarFlagsDry" — confere contagens (copiadas / puladas /
+//            conflitos); depois "migrarFlags" — copia ✅/❌ de T→V (Sessão)
+//            e U→X (Formação) só onde o destino está vazio, e libera as
+//            duas abas no syncLeads()
 //       9.4. "previewSessaoMapeamento" / "previewFormacao" /
 //            "previewSessaoIndividual" — confere as 3 últimas linhas
 //       9.5. "backfillFormacao" / "backfillSessaoIndividual" — linhas sem ✅
 //            entram com a data da coluna Data
-//       9.6. Preencher CONFIG.REPARO_DATA_CORTE → "repararLeadsRemapeadosDry";
+//       9.6. Preencher CONFIG.REPARO_CORTE_SESSAO_MAPEAMENTO e
+//            CONFIG.REPARO_CORTE_FORMACAO → "repararLeadsRemapeadosDry";
 //            conferidas as contagens → "repararLeadsRemapeadosReal"
 //       9.7. "createTimeTrigger"
 //     Sessão Individual ainda NÃO está no syncLeads().
