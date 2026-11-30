@@ -266,7 +266,8 @@ function sendToSupabase(lead) {
 // ─── LIMPEZA DE CÉLULAS (Formação / Sessão de Mapeamento / Sessão Individual / Webnário) ──
 /**
  * Lê uma célula como texto limpo:
- *  - ✅ / ❌ numa coluna de dado (resto da flag antiga) → vazio
+ *  - ✅ / ❌ numa coluna de dado (resto da flag antiga) → vazio, inclusive
+ *    variantes como "✅ ✅" ou "❌" + U+FE0F (ver ehTextoDeFlag)
  *  - valor repetido duas vezes ("25–34 anos 25–34 anos") → uma vez só
  */
 function lerCelula(row, colNum) {
@@ -277,10 +278,22 @@ function lerCelula(row, colNum) {
     return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm:ss');
   }
   var s = String(v).trim();
-  if (s === CONFIG.FLAG_OK || s === CONFIG.FLAG_ERR) return '';
+  if (ehTextoDeFlag(s)) return '';
   var rep = s.match(/^([\s\S]+?)\s+\1$/);
   if (rep) s = rep[1].trim();
   return s;
+}
+
+/**
+ * true se a célula só contém ✅/❌ (uma ou mais vezes), com espaços e/ou o
+ * seletor de variação U+FE0F no meio — ex.: "✅", "✅ ✅", "❌️".
+ * Usado só na leitura de colunas de DADO; a checagem da coluna de flag
+ * (sync/backfill/migrarFlags) continua exigindo ✅ ou ❌ exatos.
+ */
+function ehTextoDeFlag(s) {
+  var limpo = String(s).replace(/[\s️]/g, '');
+  if (limpo === '') return false;
+  return limpo.split(CONFIG.FLAG_OK).join('').split(CONFIG.FLAG_ERR).join('') === '';
 }
 
 /**
@@ -980,10 +993,27 @@ function backfillLeads() {
 }
 
 /**
+ * Simulação do backfillLeads() — não grava nada no Supabase nem na planilha.
+ * Por aba (Iscas, Respondi.app), só das linhas com ❌ na flag: quantas seriam
+ * inseridas, quantas puladas por já existirem no Supabase e quantas por falta
+ * de data. Loga só contagens, sem dado de lead.
+ */
+function backfillLeadsDry() {
+  Logger.log('=== BACKFILL (dry) INICIADO ===');
+  var existing = fetchExistingContacts();
+  Logger.log('Contatos já no Supabase: ' + existing.count);
+
+  backfillSheet('Iscas', CONFIG.ISCAS_COLUMNS, CONFIG.FLAG_COLUMN_ISCAS, 'Iscas', existing, true);
+  backfillSheet('Respondi.app', CONFIG.RESPONDI_COLUMNS, CONFIG.FLAG_COLUMN_RESPONDI, 'Respondi.app', existing, true);
+
+  Logger.log('=== BACKFILL (dry) CONCLUÍDO ===');
+}
+
+/**
  * Busca todos os celulares e e-mails já presentes na tabela do Supabase.
  * Usa paginação para suportar mais de 1 000 registros.
- * phones/emails: valor cru (backfillSheet de Iscas/Respondi).
- * phonesNorm/emailsNorm: celular normalizado e e-mail minúsculo (backfillSheetCom).
+ * phones/emails: valor cru (não usados pelos backfills atuais; mantidos por compatibilidade).
+ * phonesNorm/emailsNorm: celular normalizado e e-mail minúsculo + trim (todos os backfills).
  */
 function fetchExistingContacts() {
   var phones = {};
@@ -1034,8 +1064,11 @@ function fetchExistingContacts() {
 /**
  * Percorre uma aba desde a linha 2 e insere os leads ausentes no Supabase.
  * Linhas já marcadas com ✅ são ignoradas. Linhas com ❌ são retentadas.
+ * Duplicidade: celular normalizado (normalizarCelular) ou e-mail em
+ * minúsculas + trim, contra o Supabase e contra o que já entrou nesta execução.
+ * dry=true: não grava nada; loga só contagens das linhas com ❌.
  */
-function backfillSheet(sheetName, cols, flagCol, fonte, existing) {
+function backfillSheet(sheetName, cols, flagCol, fonte, existing, dry) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
@@ -1049,30 +1082,45 @@ function backfillSheet(sheetName, cols, flagCol, fonte, existing) {
   var flagColIdx = columnLetterToIndex(flagCol);
   var inserted = 0;
   var skipped = 0;
+  // Contagens do modo dry (só linhas com ❌)
+  var d = { erro: 0, inseririam: 0, jaExistem: 0, semData: 0, antesDoCorte: 0, semContato: 0 };
 
   var data = sheet.getRange(2, 1, lastRow - 1, flagColIdx).getValues();
 
   data.forEach(function (row, i) {
     var rowNumber = i + 2;
-    var flagCell = sheet.getRange(rowNumber, flagColIdx);
-    var flag = String(flagCell.getValue()).trim();
+    var flag = String(row[flagColIdx - 1]).trim();
 
     if (flag === CONFIG.FLAG_OK) { skipped++; return; }
+    if (dry && flag !== CONFIG.FLAG_ERR) return;   // dry conta só as linhas ❌
+    if (dry) d.erro++;
 
     // Filtra por data de corte
     var rowDate = row[cols.data - 1];
-    if (!(rowDate instanceof Date) || rowDate < CONFIG.BACKFILL_FROM) { skipped++; return; }
+    if (!(rowDate instanceof Date) || isNaN(rowDate.getTime())) { skipped++; if (dry) d.semData++; return; }
+    if (rowDate < CONFIG.BACKFILL_FROM) { skipped++; if (dry) d.antesDoCorte++; return; }
 
-    var celular = String(row[cols.telefone - 1] || '').trim();
-    var email = String(row[cols.email - 1] || '').trim();
+    var celular = normalizarCelular(row[cols.telefone - 1]);
+    var email = String(row[cols.email - 1] || '').trim().toLowerCase();
 
-    if (!celular && !email) { skipped++; return; }
+    if (!celular && !email) { skipped++; if (dry) d.semContato++; return; }
 
-    if ((celular && existing.phones[celular]) || (email && existing.emails[email])) {
-      flagCell.setValue(CONFIG.FLAG_OK);
+    if ((celular && existing.phonesNorm[celular]) || (email && existing.emailsNorm[email])) {
       skipped++;
+      if (dry) { d.jaExistem++; return; }
+      sheet.getRange(rowNumber, flagColIdx).setValue(CONFIG.FLAG_OK);
       return;
     }
+
+    if (dry) {
+      // conta como inserida e reserva o contato, igual à execução real
+      d.inseririam++;
+      if (celular) existing.phonesNorm[celular] = true;
+      if (email) existing.emailsNorm[email] = true;
+      return;
+    }
+
+    var flagCell = sheet.getRange(rowNumber, flagColIdx);
 
     var lead = buildLead(row, cols, fonte);
 
@@ -1087,11 +1135,19 @@ function backfillSheet(sheetName, cols, flagCol, fonte, existing) {
     SpreadsheetApp.flush();
 
     if (success) {
-      if (celular) existing.phones[celular] = true;
-      if (email) existing.emails[email] = true;
+      if (celular) existing.phonesNorm[celular] = true;
+      if (email) existing.emailsNorm[email] = true;
       inserted++;
     }
   });
+
+  if (dry) {
+    Logger.log(sheetName + ' (dry, só linhas ❌): ' + d.erro + ' com ❌ | ' + d.inseririam + ' seriam inseridas | '
+      + d.jaExistem + ' puladas por já existirem no Supabase | ' + d.semData + ' puladas por falta de data | '
+      + d.antesDoCorte + ' antes do corte de ' + Utilities.formatDate(CONFIG.BACKFILL_FROM, Session.getScriptTimeZone(), 'dd/MM/yyyy')
+      + ' | ' + d.semContato + ' sem celular/e-mail');
+    return;
+  }
 
   Logger.log(sheetName + ': ' + inserted + ' inseridos, ' + skipped + ' ignorados.');
 }
