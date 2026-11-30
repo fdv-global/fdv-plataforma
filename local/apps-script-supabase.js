@@ -1,6 +1,6 @@
 // ============================================================
 //  FDV LEAD SYNC — Google Apps Script
-//  Iscas e Respondi.app → Supabase (PostgreSQL)
+//  Abas da planilha de leads → Supabase (PostgreSQL)
 //
 //  Substitui a integração anterior com Firebase Firestore.
 //  Usa a Supabase REST API via UrlFetchApp.
@@ -9,7 +9,7 @@
 var CONFIG = {
   // Coluna onde a flag ✅/❌ é gravada
   FLAG_COLUMN_ISCAS: 'Q',   // coluna 17
-  FLAG_COLUMN_RESPONDI: 'V',   // coluna 22
+  FLAG_COLUMN_RESPONDI: 'V',   // coluna 22 — Respondi.app fora do syncLeads(); só backfillLeads() usa
 
   // Mapeamento de colunas — ISCAS
   ISCAS_COLUMNS: {
@@ -17,7 +17,7 @@ var CONFIG = {
     email: 6, instagram: 7, desafio: 8, profissao: 9, renda: 10,
   },
 
-  // Mapeamento de colunas — Respondi.app
+  // Mapeamento de colunas — Respondi.app (fora do syncLeads(); mantido pro backfillLeads())
   RESPONDI_COLUMNS: {
     origem: 1, data: 2, status: 3, nome: 4, telefone: 5,
     email: 6, instagram: 7, idade: 8, desafio: 9, profissao: 10,
@@ -34,56 +34,102 @@ var CONFIG = {
     table: 'leads',
   },
 
-  // Mapeamento de colunas — Formação
+  // Mapeamento de colunas — Formação (cabeçalho novo)
   FORMACAO_COLUMNS: {
+    origem: 1, data: 2, status: 3, nome: 4, telefone: 5,
+    email: 6, instagram: 7, tempoConhece: 8, idade: 9, desafio: 10,
+    profissao: 11, jaParticipou: 12, jaEAluna: 13, tempoConhece2: 14, renda: 15,
+    motivo: 16, deOnde: 17,
+    utmCampaign: 18, utmMedium: 19, utmContent: 20, utmSource: 21,
+    origem2: 22,
+  },
+
+  // Flag nova: X (24). A antiga (U, 21) agora é a coluna utmSource — ver migrarFlags().
+  FLAG_COLUMN_FORMACAO: 'X',          // coluna 24
+  FLAG_COLUMN_FORMACAO_ANTIGA: 'U',   // coluna 21 — só leitura, usada por migrarFlags()/diagnosticoAbas()
+
+  // Mapeamento de colunas — Sessão de Mapeamento (cabeçalho novo)
+  SESSAO_MAPEAMENTO_COLUMNS: {
+    origem: 1, data: 2, nome: 3, status: 4, telefone: 5,
+    instagram: 6, email: 7, faixaEtaria: 8, profissao: 9, renda: 10,
+    // col 11 = cópia da renda → ignorada de propósito
+    desafio: 12, tempoPadrao: 13, jaFezDesenvolvimento: 14,
+    comoConheceu: 15, tempoConhece: 16, jaEAluna: 17,
+    // col 18 ("Como funciona a Sessão de Mapeamento") é texto informativo → ignorada
+    periodoPreferido: 19, decisaoFinanceira: 20,
+  },
+
+  // Flag nova: V (22). A antiga (T, 20) agora é a coluna decisaoFinanceira — ver migrarFlags().
+  FLAG_COLUMN_SESSAO_MAPEAMENTO: 'V',          // coluna 22
+  FLAG_COLUMN_SESSAO_MAPEAMENTO_ANTIGA: 'T',   // coluna 20 — só leitura, usada por migrarFlags()/diagnosticoAbas()
+
+  // Mapeamento de colunas — Sessão Individual (aba nova, SEM coluna Origem)
+  // Origem fixa "Sessão Individual" (vem do parâmetro fonte).
+  // Da coluna 20 em diante: utm, gclid, fbclid e 3 valores sem cabeçalho
+  // (0, código, "Completa") → ignorados.
+  SESSAO_INDIVIDUAL_COLUMNS: {
+    data: 1, nome: 2, status: 3, telefone: 4, instagram: 5,
+    email: 6, faixaEtaria: 7, profissao: 8,
+    // ATENÇÃO: nesta aba a pergunta de renda é "salário ou pró-labore dos
+    // últimos 3 meses" (nas outras abas é renda mensal). A lógica de gravação
+    // é a mesma — vai pro campo renda do lead sem conversão.
+    renda: 9,
+    decisaoFinanceira: 10, desafio: 11, tempoPadrao: 12, jaFezDesenvolvimento: 13,
+    comoConheceu: 14, tempoConhece: 15, jaEAluna: 16,
+    // col 17 é texto informativo → ignorada
+    periodoPreferido: 18, proximoPasso: 19,
+  },
+
+  FLAG_COLUMN_SESSAO_INDIVIDUAL: 'AE',   // coluna 31
+
+  // Mapeamento de colunas — Webnário (sem mudança)
+  // Não tem "Já é aluna"; col 16 é "Quantas aulas já assistiu".
+  WEBNARIO_COLUMNS: {
+    origem: 1, data: 2, nome: 3, status: 4, telefone: 5,
+    instagram: 6, email: 7, faixaEtaria: 8, profissao: 9, renda: 10,
+    decisaoFinanceira: 11, desafio: 12, tempoPadrao: 13, jaFezDesenvolvimento: 14,
+    comoConheceu: 15, aulasAssistidas: 16, periodoPreferido: 18,
+    // col 17 ("Como funciona a Sessão de Mapeamento") fora — texto informativo.
+  },
+
+  FLAG_COLUMN_WEBNARIO: 'S',   // coluna 19 — confirmado por Muy
+
+  // Mapeamentos ANTIGOS — usados só por repararLeadsRemapeados() pra recalcular
+  // o observacoes que o trigger gravou com o cabeçalho velho (e assim saber se
+  // ele foi editado no app depois). Não usar pra sync.
+  FORMACAO_COLUMNS_ANTIGO: {
     origem: 1, data: 2, status: 3, nome: 4, telefone: 5,
     email: 6, instagram: 7, profissao: 8, renda: 9,
     utmCampaign: 10, utmMedium: 11, utmContent: 12, utmSource: 13,
     desafio: 14, motivo: 15, jaParticipou: 16, jaEAluna: 17,
     tempoConhece: 18, deOnde: 19, origem2: 20,
   },
-
-  FLAG_COLUMN_FORMACAO: 'U',   // coluna 21
-
-  // Mapeamento de colunas — Sessão de Mapeamento
-  // Colunas 1–15 idênticas (mesmo campo, mesma posição) às de WEBNARIO_COLUMNS.
-  // A partir da 16 divergem: aqui tem "Já é aluna" (17) que Webnário não tem.
-  SESSAO_MAPEAMENTO_COLUMNS: {
+  SESSAO_MAPEAMENTO_COLUMNS_ANTIGO: {
     origem: 1, data: 2, nome: 3, status: 4, telefone: 5,
     instagram: 6, email: 7, faixaEtaria: 8, profissao: 9, renda: 10,
     decisaoFinanceira: 11, desafio: 12, tempoPadrao: 13, jaFezDesenvolvimento: 14,
     comoConheceu: 15, tempoConhece: 16, jaEAluna: 17, periodoPreferido: 19,
-    // col 18 ("Como funciona a Sessão de Mapeamento") propositalmente fora do
-    // mapeamento — é texto informativo mostrado ao lead, não resposta dele.
   },
-
-  // Mapeamento de colunas — Webnário
-  // Colunas 1–15 idênticas às de SESSAO_MAPEAMENTO_COLUMNS. Da 16 em diante diverge:
-  // não tem "Já é aluna"; col 16 é "Quantas aulas já assistiu" (pergunta diferente).
-  WEBNARIO_COLUMNS: {
-    origem: 1, data: 2, nome: 3, status: 4, telefone: 5,
-    instagram: 6, email: 7, faixaEtaria: 8, profissao: 9, renda: 10,
-    decisaoFinanceira: 11, desafio: 12, tempoPadrao: 13, jaFezDesenvolvimento: 14,
-    comoConheceu: 15, aulasAssistidas: 16, periodoPreferido: 18,
-    // col 17 ("Como funciona a Sessão de Mapeamento") fora, mesmo motivo acima.
-  },
-
-  FLAG_COLUMN_SESSAO_MAPEAMENTO: 'T',   // coluna 20 — confirmado por Muy
-  FLAG_COLUMN_WEBNARIO: 'S',   // coluna 19 — confirmado por Muy
 
   // Linhas iniciais de cada aba (ignora histórico antigo)
   START_ROW_ISCAS: 2038,
   START_ROW_RESPONDI: 1153,
   START_ROW_FORMACAO: 2,
-  // Sessão de Mapeamento e Webnário são abas novas (sem histórico de milhares de
-  // linhas) — syncLeads() já pode varrer a partir da linha 2. Linhas antigas
-  // acumuladas antes da integração recebem ✅ via backfillLeadsQualificacao()
-  // (preserva a coluna Data original), então syncLeads() as pula normalmente.
   START_ROW_SESSAO_MAPEAMENTO: 2,
   START_ROW_WEBNARIO: 2,
+  START_ROW_SESSAO_INDIVIDUAL: 2,
 
-  // Data de corte para o backfill (inclusive)
+  // Data de corte para o backfill de Iscas/Respondi (inclusive)
   BACKFILL_FROM: new Date(2026, 4, 25), // 25 de maio de 2026 — data de corte do reset
+
+  // Data de corte para repararLeadsRemapeadosDry()/Real() — preencher antes de
+  // rodar, ex.: '17/11/2026'. Enquanto null, os dois wrappers recusam rodar.
+  REPARO_DATA_CORTE: null,
+
+  // Propriedade do script gravada por migrarFlags(). Enquanto não existir,
+  // syncLeads() NÃO processa Formação nem Sessão de Mapeamento (a coluna de
+  // flag nova estaria vazia e todas as linhas seriam reenviadas).
+  PROP_FLAGS_MIGRADAS: 'FLAGS_MIGRADAS_V22_X24',
 
   FLAG_OK: '✅',
   FLAG_ERR: '❌',
@@ -92,14 +138,25 @@ var CONFIG = {
 // ─── ENTRADA PRINCIPAL ───────────────────────────────────────────────
 /**
  * Função principal — executada pelo trigger de 5 minutos.
- * Varre as duas abas e envia leads novos ao Supabase.
+ * Varre as abas e envia leads novos ao Supabase.
+ * Respondi.app removida. Sessão Individual ainda NÃO entra aqui
+ * (usar backfillSessaoIndividual() manualmente).
  */
 function syncLeads() {
   processSheet('Iscas', CONFIG.ISCAS_COLUMNS, CONFIG.FLAG_COLUMN_ISCAS, 'Iscas', CONFIG.START_ROW_ISCAS);
-  processSheet('Respondi.app', CONFIG.RESPONDI_COLUMNS, CONFIG.FLAG_COLUMN_RESPONDI, 'Respondi.app', CONFIG.START_ROW_RESPONDI);
-  processSheetFormacao('Formação', CONFIG.FORMACAO_COLUMNS, CONFIG.FLAG_COLUMN_FORMACAO, 'Formação', CONFIG.START_ROW_FORMACAO);
-  processSheetQualificacao('Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 'Sessão de Mapeamento', CONFIG.START_ROW_SESSAO_MAPEAMENTO);
+
+  if (flagsMigradas()) {
+    processSheetFormacao('Formação', CONFIG.FORMACAO_COLUMNS, CONFIG.FLAG_COLUMN_FORMACAO, 'Formação', CONFIG.START_ROW_FORMACAO);
+    processSheetQualificacao('Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 'Sessão de Mapeamento', CONFIG.START_ROW_SESSAO_MAPEAMENTO);
+  } else {
+    Logger.log('⚠️ migrarFlags() ainda não rodou — Formação e Sessão de Mapeamento puladas neste ciclo.');
+  }
+
   processSheetQualificacao('Webnário', CONFIG.WEBNARIO_COLUMNS, CONFIG.FLAG_COLUMN_WEBNARIO, 'Webnário', CONFIG.START_ROW_WEBNARIO);
+}
+
+function flagsMigradas() {
+  return PropertiesService.getScriptProperties().getProperty(CONFIG.PROP_FLAGS_MIGRADAS) === '1';
 }
 
 // ─── PROCESSAR ABA ───────────────────────────────────────────────────
@@ -132,7 +189,7 @@ function processSheet(sheetName, cols, flagCol, fonte, startRow) {
   });
 }
 
-// ─── MONTAR OBJETO DO LEAD ───────────────────────────────────────────
+// ─── MONTAR OBJETO DO LEAD (Iscas / Respondi.app) ───────────────────
 function buildLead(row, cols, fonte) {
   function get(colNum) {
     return colNum ? String(row[colNum - 1] || '').trim() : '';
@@ -204,51 +261,89 @@ function sendToSupabase(lead) {
   }
 }
 
+// ─── LIMPEZA DE CÉLULAS (Formação / Sessão de Mapeamento / Sessão Individual / Webnário) ──
+/**
+ * Lê uma célula como texto limpo:
+ *  - ✅ / ❌ numa coluna de dado (resto da flag antiga) → vazio
+ *  - valor repetido duas vezes ("25–34 anos 25–34 anos") → uma vez só
+ */
+function lerCelula(row, colNum) {
+  if (!colNum) return '';
+  var v = row[colNum - 1];
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) {
+    return isNaN(v.getTime()) ? '' : Utilities.formatDate(v, Session.getScriptTimeZone(), 'dd/MM/yyyy HH:mm:ss');
+  }
+  var s = String(v).trim();
+  if (s === CONFIG.FLAG_OK || s === CONFIG.FLAG_ERR) return '';
+  var rep = s.match(/^([\s\S]+?)\s+\1$/);
+  if (rep) s = rep[1].trim();
+  return s;
+}
+
+/**
+ * Converte a célula Data em Date. Aceita Date nativo ou texto
+ * dd/mm/aaaa com vírgula opcional e hora/segundos opcionais:
+ * "29/11/2026, 09:39:05", "30/11/2026 05:10", "30/11/2026".
+ * Retorna null se não for data válida.
+ */
+function parseDataCelula(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
+  var s = String(v === null || v === undefined ? '' : v).trim();
+  var m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4}),?(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!m) return null;
+  var d = +m[1], mo = +m[2], y = +m[3];
+  var h = m[4] ? +m[4] : 0, mi = m[5] ? +m[5] : 0, se = m[6] ? +m[6] : 0;
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return null;
+  var dt = new Date(y, mo - 1, d, h, mi, se);
+  if (dt.getMonth() !== mo - 1 || dt.getDate() !== d) return null; // ex.: 31/02
+  return dt;
+}
+
+/** Celular só com dígitos, sem DDI 55 e sem zero à esquerda. */
+function normalizarCelular(v) {
+  var d = String(v === null || v === undefined ? '' : v).replace(/\D/g, '');
+  if (d.length >= 12 && d.indexOf('55') === 0) d = d.slice(2);
+  d = d.replace(/^0+/, '');
+  return d.length >= 8 ? d : '';
+}
+
+/** Se o instagram parece e-mail e o e-mail está vazio, move pro e-mail. */
+function ajustarContato(lead) {
+  if (!lead.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.instagram || '')) {
+    lead.email = lead.instagram;
+    lead.instagram = '';
+  }
+  return lead;
+}
+
 // ─── ABA FORMAÇÃO ────────────────────────────────────────────────────
 function processSheetFormacao(sheetName, cols, flagCol, fonte, startRow) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheet = ss.getSheetByName(sheetName);
-  if (!sheet) {
-    Logger.log('Aba "' + sheetName + '" não encontrada — pulando.');
-    return;
-  }
-
-  var lastRow = sheet.getLastRow();
-  if (lastRow < startRow) return;
-
-  var flagColIdx = columnLetterToIndex(flagCol);
-  var data = sheet.getRange(startRow, 1, lastRow - startRow + 1, flagColIdx).getValues();
-
-  data.forEach(function (row, i) {
-    var rowNumber = i + startRow;
-    var flagCell = sheet.getRange(rowNumber, flagColIdx);
-    var flag = String(flagCell.getValue()).trim();
-
-    if (flag === CONFIG.FLAG_OK || flag === CONFIG.FLAG_ERR) return;
-
-    var lead = buildLeadFormacao(row, cols, fonte);
-    var success = sendToSupabase(lead);
-
-    flagCell.setValue(success ? CONFIG.FLAG_OK : CONFIG.FLAG_ERR);
-    SpreadsheetApp.flush();
-  });
+  processSheetCom(buildLeadFormacao, sheetName, cols, flagCol, fonte, startRow);
 }
 
 function buildLeadFormacao(row, cols, fonte) {
-  function get(colNum) {
-    return colNum ? String(row[colNum - 1] || '').trim() : '';
-  }
+  function get(colNum) { return lerCelula(row, colNum); }
 
   var obsLines = [];
-  if (get(cols.desafio))      obsLines.push('Desafio: '           + get(cols.desafio));
-  if (get(cols.motivo))       obsLines.push('Motivo: '            + get(cols.motivo));
-  if (get(cols.jaParticipou)) obsLines.push('Já participou: '     + get(cols.jaParticipou));
-  if (get(cols.jaEAluna))     obsLines.push('Já é aluna: '        + get(cols.jaEAluna));
-  if (get(cols.tempoConhece)) obsLines.push('Tempo que conhece: ' + get(cols.tempoConhece));
-  if (get(cols.deOnde))       obsLines.push('De onde conhece: '   + get(cols.deOnde));
-  if (get(cols.origem2))      obsLines.push('ORIGEM2: '           + get(cols.origem2));
+  if (get(cols.status))        obsLines.push('statusFormulario: '       + get(cols.status));
+  if (get(cols.idade))         obsLines.push('Idade: '                  + get(cols.idade));
+  if (get(cols.desafio))       obsLines.push('Desafio: '                + get(cols.desafio));
+  if (get(cols.motivo))        obsLines.push('Motivo: '                 + get(cols.motivo));
+  if (get(cols.jaParticipou))  obsLines.push('Já participou: '          + get(cols.jaParticipou));
+  if (get(cols.jaEAluna))      obsLines.push('Já é aluna: '             + get(cols.jaEAluna));
+  if (get(cols.tempoConhece))  obsLines.push('Tempo que conhece: '      + get(cols.tempoConhece));
+  if (get(cols.tempoConhece2)) obsLines.push('Tempo que conhece (2): '  + get(cols.tempoConhece2));
+  if (get(cols.deOnde))        obsLines.push('De onde conhece: '        + get(cols.deOnde));
+  if (get(cols.origem2))       obsLines.push('ORIGEM2: '                + get(cols.origem2));
+  // A renda da Formação às vezes vem com texto de profissão colado
+  // ("Até R$1.500  Sou farmacêutica..."). Só 1 amostra — não tentamos separar:
+  // o valor bruto fica aqui e em renda, sem limpeza.
+  if (get(cols.renda))         obsLines.push('rendaBruta: '             + get(cols.renda));
 
-  return {
+  // Status "Inválido"/"Não Qualificado" entra normalmente como aguardando;
+  // o texto original fica em statusFormulario.
+  return ajustarContato({
     nome:         get(cols.nome),
     celular:      get(cols.telefone),
     email:        get(cols.email),
@@ -264,17 +359,16 @@ function buildLeadFormacao(row, cols, fonte) {
     utm_medium:   get(cols.utmMedium)   || null,
     utm_content:  get(cols.utmContent)  || null,
     utm_source:   get(cols.utmSource)   || null,
-  };
+  });
 }
 
-// ─── ABAS SESSÃO DE MAPEAMENTO / WEBNÁRIO ───────────────────────────
-// Histórico acumulado das duas abas já foi importado via
-// backfillLeadsQualificacao() (preserva a coluna Data de cada linha,
-// confirmado limpo por Muy). Por isso syncLeads() já chama
-// processSheetQualificacao(...) pras duas — cobertura contínua a cada 5 min,
-// igual às outras abas. NÃO rodar backfillLeadsQualificacao() de novo sem
-// necessidade: linhas antigas já estão flagadas ✅, reprocessar é redundante.
+// ─── ABAS SESSÃO DE MAPEAMENTO / WEBNÁRIO / SESSÃO INDIVIDUAL ───────
 function processSheetQualificacao(sheetName, cols, flagCol, fonte, startRow) {
+  processSheetCom(buildLeadQualificacao, sheetName, cols, flagCol, fonte, startRow);
+}
+
+/** Varredura do trigger: envia linhas sem ✅/❌ na coluna de flag (datachegada = hoje). */
+function processSheetCom(builder, sheetName, cols, flagCol, fonte, startRow) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
@@ -295,7 +389,7 @@ function processSheetQualificacao(sheetName, cols, flagCol, fonte, startRow) {
 
     if (flag === CONFIG.FLAG_OK || flag === CONFIG.FLAG_ERR) return;
 
-    var lead = buildLeadQualificacao(row, cols, fonte);
+    var lead = builder(row, cols, fonte);
     var success = sendToSupabase(lead);
 
     flagCell.setValue(success ? CONFIG.FLAG_OK : CONFIG.FLAG_ERR);
@@ -304,68 +398,193 @@ function processSheetQualificacao(sheetName, cols, flagCol, fonte, startRow) {
 }
 
 function buildLeadQualificacao(row, cols, fonte) {
-  function get(colNum) {
-    return colNum ? String(row[colNum - 1] || '').trim() : '';
-  }
+  function get(colNum) { return lerCelula(row, colNum); }
 
-  // Campos extras — guardados em observacoes como JSON, mesmo padrão de
-  // buildLead() (Iscas/Respondi.app). Só entra a chave se a coluna existir
-  // no mapeamento da aba (é assim que "jaEAluna" some pra Webnário e
-  // "aulasAssistidas" some pra Sessão de Mapeamento, sem função separada).
+  // Campos extras — guardados em observacoes como JSON. Só entra a chave se a
+  // coluna existir no mapeamento da aba.
   var extras = {};
-  if (cols.faixaEtaria && get(cols.faixaEtaria)) extras.faixaEtaria = get(cols.faixaEtaria);
-  if (cols.decisaoFinanceira && get(cols.decisaoFinanceira)) extras.decisaoFinanceira = get(cols.decisaoFinanceira);
-  if (cols.desafio && get(cols.desafio)) extras.desafio = get(cols.desafio);
-  if (cols.tempoPadrao && get(cols.tempoPadrao)) extras.tempoPadrao = get(cols.tempoPadrao);
-  if (cols.jaFezDesenvolvimento && get(cols.jaFezDesenvolvimento)) extras.jaFezDesenvolvimento = get(cols.jaFezDesenvolvimento);
-  if (cols.comoConheceu && get(cols.comoConheceu)) extras.comoConheceu = get(cols.comoConheceu);
-  if (cols.tempoConhece && get(cols.tempoConhece)) extras.tempoConhece = get(cols.tempoConhece);
-  if (cols.aulasAssistidas && get(cols.aulasAssistidas)) extras.aulasAssistidas = get(cols.aulasAssistidas);
-  if (cols.jaEAluna && get(cols.jaEAluna)) extras.jaEAluna = get(cols.jaEAluna);
-  if (cols.periodoPreferido && get(cols.periodoPreferido)) extras.periodoPreferido = get(cols.periodoPreferido);
+  // statusFormulario: Sessão de Mapeamento e Sessão Individual (Webnário não muda).
+  // Status "Inválido"/"Não Qualificado" entra normalmente como aguardando.
+  if (fonte !== 'Webnário' && get(cols.status)) extras.statusFormulario = get(cols.status);
+  if (get(cols.faixaEtaria)) extras.faixaEtaria = get(cols.faixaEtaria);
+  if (get(cols.decisaoFinanceira)) extras.decisaoFinanceira = get(cols.decisaoFinanceira);
+  if (get(cols.desafio)) extras.desafio = get(cols.desafio);
+  if (get(cols.tempoPadrao)) extras.tempoPadrao = get(cols.tempoPadrao);
+  if (get(cols.jaFezDesenvolvimento)) extras.jaFezDesenvolvimento = get(cols.jaFezDesenvolvimento);
+  if (get(cols.comoConheceu)) extras.comoConheceu = get(cols.comoConheceu);
+  if (get(cols.tempoConhece)) extras.tempoConhece = get(cols.tempoConhece);
+  if (get(cols.aulasAssistidas)) extras.aulasAssistidas = get(cols.aulasAssistidas);
+  if (get(cols.jaEAluna)) extras.jaEAluna = get(cols.jaEAluna);
+  if (get(cols.periodoPreferido)) extras.periodoPreferido = get(cols.periodoPreferido);
+  if (get(cols.proximoPasso)) extras.proximoPasso = get(cols.proximoPasso);
 
-  return {
+  return ajustarContato({
     nome: get(cols.nome),
     celular: get(cols.telefone),
     email: get(cols.email),
     instagram: get(cols.instagram),
     profissao: get(cols.profissao),
     renda: get(cols.renda),
-    origem: get(cols.origem) || fonte,
+    origem: get(cols.origem) || fonte,   // Sessão Individual não tem coluna Origem → fonte
     status: 'aguardando',
     datachegada: Utilities.formatDate(new Date(), Session.getScriptTimeZone(), 'yyyy-MM-dd'),
     observacoes: Object.keys(extras).length > 0 ? JSON.stringify(extras) : null,
     etiquetas: [],
-  };
+  });
 }
 
-// ─── BACKFILL — SESSÃO DE MAPEAMENTO / WEBNÁRIO (executar UMA VEZ) ──
+// ─── MIGRAÇÃO DE FLAGS (executar UMA VEZ, antes do trigger voltar a rodar) ──
 /**
- * Importação das linhas já acumuladas nas duas abas novas, preservando a
- * coluna Data original de cada linha (evita datachegada=hoje em massa).
- * Antes de rodar de verdade: rode previewSessaoMapeamento()/previewWebnario()
- * pra conferir o mapeamento nas primeiras linhas, sem gravar nada no Supabase.
- *
- * Execute UMA VEZ manualmente: selecione "backfillLeadsQualificacao" → ▶ Executar
+ * Copia ✅/❌ da coluna de flag antiga para a nova:
+ *   Sessão de Mapeamento: T (20) → V (22)
+ *   Formação:             U (21) → X (24)
+ * Só copia onde a antiga é exatamente ✅ ou ❌ e a nova está vazia.
+ * Não apaga nada. Loga só contagens. No fim grava a propriedade que libera
+ * Formação e Sessão de Mapeamento no syncLeads().
+ */
+function migrarFlags() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var abas = [
+    { nome: 'Sessão de Mapeamento', antiga: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO_ANTIGA, nova: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO },
+    { nome: 'Formação', antiga: CONFIG.FLAG_COLUMN_FORMACAO_ANTIGA, nova: CONFIG.FLAG_COLUMN_FORMACAO },
+  ];
+  var tudoOk = true;
+
+  abas.forEach(function (a) {
+    var sheet = ss.getSheetByName(a.nome);
+    if (!sheet) { Logger.log('Aba "' + a.nome + '" não encontrada — NÃO migrada.'); tudoOk = false; return; }
+    var lastRow = sheet.getLastRow();
+    if (lastRow < 2) { Logger.log(a.nome + ': sem linhas.'); return; }
+
+    var n = lastRow - 1;
+    var velhas = sheet.getRange(2, columnLetterToIndex(a.antiga), n, 1).getValues();
+    var novoRange = sheet.getRange(2, columnLetterToIndex(a.nova), n, 1);
+    var novas = novoRange.getValues();
+
+    var copiadasOk = 0, copiadasErr = 0, novaJaPreenchida = 0, antigaSemFlag = 0;
+    for (var i = 0; i < n; i++) {
+      var v = String(velhas[i][0]).trim();
+      if (v !== CONFIG.FLAG_OK && v !== CONFIG.FLAG_ERR) { antigaSemFlag++; continue; }
+      if (String(novas[i][0]).trim() !== '') { novaJaPreenchida++; continue; }
+      novas[i][0] = v;
+      if (v === CONFIG.FLAG_OK) copiadasOk++; else copiadasErr++;
+    }
+    if (copiadasOk + copiadasErr > 0) novoRange.setValues(novas);
+
+    Logger.log(a.nome + ' (' + a.antiga + '→' + a.nova + '): ' + n + ' linhas | copiadas ✅ ' + copiadasOk
+      + ', ❌ ' + copiadasErr + ' | nova já preenchida ' + novaJaPreenchida
+      + ' | antiga sem ✅/❌ ' + antigaSemFlag);
+  });
+
+  SpreadsheetApp.flush();
+  if (tudoOk) {
+    PropertiesService.getScriptProperties().setProperty(CONFIG.PROP_FLAGS_MIGRADAS, '1');
+    Logger.log('Flags migradas — syncLeads() volta a processar Formação e Sessão de Mapeamento.');
+  } else {
+    Logger.log('Migração incompleta — syncLeads() continua pulando Formação e Sessão de Mapeamento.');
+  }
+}
+
+// ─── DIAGNÓSTICO (só leitura) ────────────────────────────────────────
+/**
+ * Por aba: nome, última linha, cabeçalho com número/letra de cada coluna,
+ * flag configurada e contagem de ✅/❌/vazio/outro nela (e na flag antiga,
+ * quando houver). Não loga nenhum dado de lead.
+ */
+function diagnosticoAbas() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var abas = [
+    { nome: 'Iscas', flag: CONFIG.FLAG_COLUMN_ISCAS, start: CONFIG.START_ROW_ISCAS },
+    { nome: 'Formação', flag: CONFIG.FLAG_COLUMN_FORMACAO, antiga: CONFIG.FLAG_COLUMN_FORMACAO_ANTIGA, start: CONFIG.START_ROW_FORMACAO },
+    { nome: 'Sessão de Mapeamento', flag: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, antiga: CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO_ANTIGA, start: CONFIG.START_ROW_SESSAO_MAPEAMENTO },
+    { nome: 'Webnário', flag: CONFIG.FLAG_COLUMN_WEBNARIO, start: CONFIG.START_ROW_WEBNARIO },
+    { nome: 'Sessão Individual', flag: CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, start: CONFIG.START_ROW_SESSAO_INDIVIDUAL },
+  ];
+
+  Logger.log('flagsMigradas = ' + flagsMigradas());
+
+  abas.forEach(function (a) {
+    var sheet = ss.getSheetByName(a.nome);
+    if (!sheet) { Logger.log('── ' + a.nome + ': ABA NÃO ENCONTRADA'); return; }
+
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    Logger.log('── ' + a.nome + ' | última linha ' + lastRow + ' | última coluna ' + lastCol
+      + ' (' + columnIndexToLetter(lastCol) + ') | flag ' + a.flag + ' (' + columnLetterToIndex(a.flag) + ')'
+      + (a.antiga ? ' | flag antiga ' + a.antiga + ' (' + columnLetterToIndex(a.antiga) + ')' : '')
+      + ' | linha inicial ' + a.start);
+
+    if (lastCol > 0) {
+      var header = sheet.getRange(1, 1, 1, lastCol).getValues()[0];
+      var partes = header.map(function (h, i) {
+        return (i + 1) + '(' + columnIndexToLetter(i + 1) + ')=' + String(h).replace(/\s+/g, ' ').trim();
+      });
+      Logger.log('   cabeçalho: ' + partes.join(' | '));
+    }
+
+    Logger.log('   flag ' + a.flag + ': ' + contarFlags(sheet, a.flag, a.start, lastRow));
+    if (a.antiga) Logger.log('   flag antiga ' + a.antiga + ': ' + contarFlags(sheet, a.antiga, a.start, lastRow));
+  });
+}
+
+function contarFlags(sheet, letra, startRow, lastRow) {
+  if (lastRow < startRow) return 'sem linhas';
+  var vals = sheet.getRange(startRow, columnLetterToIndex(letra), lastRow - startRow + 1, 1).getValues();
+  var ok = 0, err = 0, vazio = 0, outro = 0;
+  vals.forEach(function (r) {
+    var v = String(r[0]).trim();
+    if (v === CONFIG.FLAG_OK) ok++;
+    else if (v === CONFIG.FLAG_ERR) err++;
+    else if (v === '') vazio++;
+    else outro++;
+  });
+  return '✅ ' + ok + ' | ❌ ' + err + ' | vazio ' + vazio + ' | outro valor ' + outro;
+}
+
+// ─── BACKFILL (preserva a coluna Data) ───────────────────────────────
+/**
+ * Importação das linhas já acumuladas, preservando a coluna Data original de
+ * cada linha (evita datachegada=hoje em massa). Rode o preview da aba antes.
+ * Execute manualmente no editor.
  */
 function backfillLeadsQualificacao() {
+  if (!flagsMigradas()) { Logger.log('Rode migrarFlags() antes — Sessão de Mapeamento usa a flag nova (V).'); return; }
   Logger.log('=== BACKFILL SESSÃO DE MAPEAMENTO / WEBNÁRIO INICIADO ===');
   var existing = fetchExistingContacts();
   Logger.log('Contatos já no Supabase: ' + existing.count);
 
-  backfillSheetQualificacao('Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 'Sessão de Mapeamento', existing);
-  backfillSheetQualificacao('Webnário', CONFIG.WEBNARIO_COLUMNS, CONFIG.FLAG_COLUMN_WEBNARIO, 'Webnário', existing);
+  backfillSheetCom(buildLeadQualificacao, 'Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 'Sessão de Mapeamento', existing);
+  backfillSheetCom(buildLeadQualificacao, 'Webnário', CONFIG.WEBNARIO_COLUMNS, CONFIG.FLAG_COLUMN_WEBNARIO, 'Webnário', existing);
 
   Logger.log('=== BACKFILL SESSÃO DE MAPEAMENTO / WEBNÁRIO CONCLUÍDO ===');
+}
+
+function backfillSessaoIndividual() {
+  Logger.log('=== BACKFILL SESSÃO INDIVIDUAL INICIADO ===');
+  var existing = fetchExistingContacts();
+  Logger.log('Contatos já no Supabase: ' + existing.count);
+  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing);
+  Logger.log('=== BACKFILL SESSÃO INDIVIDUAL CONCLUÍDO ===');
+}
+
+function backfillFormacao() {
+  if (!flagsMigradas()) { Logger.log('Rode migrarFlags() antes — Formação usa a flag nova (X).'); return; }
+  Logger.log('=== BACKFILL FORMAÇÃO INICIADO ===');
+  var existing = fetchExistingContacts();
+  Logger.log('Contatos já no Supabase: ' + existing.count);
+  backfillSheetCom(buildLeadFormacao, 'Formação', CONFIG.FORMACAO_COLUMNS, CONFIG.FLAG_COLUMN_FORMACAO, 'Formação', existing);
+  Logger.log('=== BACKFILL FORMAÇÃO CONCLUÍDO ===');
 }
 
 /**
  * Percorre a aba desde a linha 2 e insere no Supabase os leads ausentes,
  * usando a coluna Data de cada linha como datachegada (nunca a data de hoje).
- * Linha sem data válida na coluna Data é pulada (logada), não fica sem sync
- * silenciosamente com data errada.
+ *  - linha com ✅ na flag → pula
+ *  - linha sem data válida → pula e loga o número da linha
+ *  - dedup por celular normalizado ou e-mail (minúsculo) contra o Supabase
+ *    e contra as linhas já inseridas nesta execução
  */
-function backfillSheetQualificacao(sheetName, cols, flagCol, fonte, existing) {
+function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
@@ -377,39 +596,35 @@ function backfillSheetQualificacao(sheetName, cols, flagCol, fonte, existing) {
   if (lastRow < 2) return;
 
   var flagColIdx = columnLetterToIndex(flagCol);
-  var inserted = 0;
-  var skipped = 0;
-  var semData = 0;
+  var inserted = 0, jaFlag = 0, duplicados = 0, semContato = 0, semData = 0, erros = 0;
 
   var data = sheet.getRange(2, 1, lastRow - 1, flagColIdx).getValues();
 
   data.forEach(function (row, i) {
     var rowNumber = i + 2;
-    var flagCell = sheet.getRange(rowNumber, flagColIdx);
-    var flag = String(flagCell.getValue()).trim();
+    var flag = String(row[flagColIdx - 1]).trim();
+    if (flag === CONFIG.FLAG_OK) { jaFlag++; return; }
 
-    if (flag === CONFIG.FLAG_OK) { skipped++; return; }
-
-    var rowDate = row[cols.data - 1];
-    if (!(rowDate instanceof Date) || isNaN(rowDate.getTime())) {
-      Logger.log('Linha ' + rowNumber + ' de "' + sheetName + '" sem data válida na coluna Data — pulando (não preenche com data de hoje).');
+    var rowDate = parseDataCelula(row[cols.data - 1]);
+    if (!rowDate) {
+      Logger.log('Linha ' + rowNumber + ' de "' + sheetName + '" sem data válida na coluna Data — pulando.');
       semData++;
-      skipped++;
       return;
     }
 
-    var celular = String(row[cols.telefone - 1] || '').trim();
-    var email = String(row[cols.email - 1] || '').trim();
+    var lead = builder(row, cols, fonte);
+    var cel = normalizarCelular(lead.celular);
+    var email = String(lead.email || '').trim().toLowerCase();
 
-    if (!celular && !email) { skipped++; return; }
+    if (!cel && !email) { semContato++; return; }
 
-    if ((celular && existing.phones[celular]) || (email && existing.emails[email])) {
+    var flagCell = sheet.getRange(rowNumber, flagColIdx);
+    if ((cel && existing.phonesNorm[cel]) || (email && existing.emailsNorm[email])) {
       flagCell.setValue(CONFIG.FLAG_OK);
-      skipped++;
+      duplicados++;
       return;
     }
 
-    var lead = buildLeadQualificacao(row, cols, fonte);
     lead.datachegada = Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd');
 
     var success = sendToSupabase(lead);
@@ -417,43 +632,225 @@ function backfillSheetQualificacao(sheetName, cols, flagCol, fonte, existing) {
     SpreadsheetApp.flush();
 
     if (success) {
-      if (celular) existing.phones[celular] = true;
-      if (email) existing.emails[email] = true;
+      if (cel) existing.phonesNorm[cel] = true;
+      if (email) existing.emailsNorm[email] = true;
       inserted++;
+    } else {
+      erros++;
     }
   });
 
-  Logger.log(sheetName + ': ' + inserted + ' inseridos, ' + skipped + ' ignorados (' + semData + ' sem data válida).');
+  Logger.log(sheetName + ': ' + inserted + ' inseridos | ' + duplicados + ' já no Supabase (flag ✅) | '
+    + jaFlag + ' já com ✅ | ' + semData + ' sem data válida | ' + semContato + ' sem celular/e-mail | ' + erros + ' erros');
 }
 
-// ─── PREVIEW (dry-run — não grava nada no Supabase) ─────────────────
+// ─── PREVIEW (não grava nada) ────────────────────────────────────────
 /**
- * Mostra nos logs como as primeiras linhas ficariam montadas como lead,
- * incluindo qual datachegada seria usada. Rode ANTES do backfill real
- * pra conferir visualmente o mapeamento de coluna.
+ * Loga as últimas N linhas da aba já montadas como lead, em JSON, com a
+ * datachegada que o backfill usaria.
  */
-function previewQualificacao(sheetName, cols, fonte, maxRows) {
+function previewUltimas(builder, sheetName, cols, fonte, flagCol, n) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) { Logger.log('Aba "' + sheetName + '" não encontrada.'); return; }
 
   var lastRow = sheet.getLastRow();
-  var n = Math.min(maxRows || 5, Math.max(lastRow - 1, 0));
-  if (n === 0) { Logger.log('Aba "' + sheetName + '" não tem linhas de dado.'); return; }
+  if (lastRow < 2) { Logger.log('Aba "' + sheetName + '" não tem linhas de dado.'); return; }
+  var first = Math.max(2, lastRow - n + 1);
+  var flagColIdx = columnLetterToIndex(flagCol);
+  var width = Math.max(sheet.getLastColumn(), flagColIdx);
+  var data = sheet.getRange(first, 1, lastRow - first + 1, width).getValues();
 
-  var data = sheet.getRange(2, 1, n, sheet.getLastColumn()).getValues();
   data.forEach(function (row, i) {
-    var lead = buildLeadQualificacao(row, cols, fonte);
-    var rowDate = row[cols.data - 1];
-    lead.datachegada = (rowDate instanceof Date && !isNaN(rowDate.getTime()))
+    var lead = builder(row, cols, fonte);
+    var rowDate = parseDataCelula(row[cols.data - 1]);
+    lead.datachegada = rowDate
       ? Utilities.formatDate(rowDate, Session.getScriptTimeZone(), 'yyyy-MM-dd')
-      : '(SEM DATA VÁLIDA — esta linha seria PULADA no backfill real)';
-    Logger.log('Linha ' + (i + 2) + ': ' + JSON.stringify(lead));
+      : '(SEM DATA VÁLIDA — seria PULADA no backfill)';
+    var out = { linha: first + i, flag: String(row[flagColIdx - 1]).trim(), lead: lead };
+    if (cols === CONFIG.FORMACAO_COLUMNS) out.rendaBruta = lerCelula(row, cols.renda);
+    Logger.log(JSON.stringify(out, null, 2));
   });
 }
 
-function previewSessaoMapeamento() { previewQualificacao('Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, 'Sessão de Mapeamento', 5); }
-function previewWebnario() { previewQualificacao('Webnário', CONFIG.WEBNARIO_COLUMNS, 'Webnário', 5); }
+function previewSessaoMapeamento() { previewUltimas(buildLeadQualificacao, 'Sessão de Mapeamento', CONFIG.SESSAO_MAPEAMENTO_COLUMNS, 'Sessão de Mapeamento', CONFIG.FLAG_COLUMN_SESSAO_MAPEAMENTO, 3); }
+function previewFormacao() { previewUltimas(buildLeadFormacao, 'Formação', CONFIG.FORMACAO_COLUMNS, 'Formação', CONFIG.FLAG_COLUMN_FORMACAO, 3); }
+function previewSessaoIndividual() { previewUltimas(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, 'Sessão Individual', CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 3); }
+function previewWebnario() { previewUltimas(buildLeadQualificacao, 'Webnário', CONFIG.WEBNARIO_COLUMNS, 'Webnário', CONFIG.FLAG_COLUMN_WEBNARIO, 3); }
+
+// ─── REPARO DOS LEADS GRAVADOS COM O CABEÇALHO VELHO ────────────────
+/**
+ * Para as linhas de Sessão de Mapeamento e Formação com Data >= dataCorte,
+ * acha o lead no Supabase pelo celular normalizado e atualiza SÓ:
+ *   profissao, renda, observacoes
+ *   + (Formação) utm_campaign, utm_medium, utm_content, utm_source
+ * Nunca mexe em status, datachegada, closer nem etapa.
+ *
+ * Proteções:
+ *  - celular com mais de um lead no Supabase → pula (conta como ambíguo)
+ *  - observacoes só é sobrescrito se estiver vazio ou idêntico ao que o
+ *    trigger gerou com o cabeçalho velho; se foi editado no app, é
+ *    preservado (conta em "obs preservada") e os demais campos são atualizados
+ *
+ * modo: 'dry' (só loga contagens) | 'real' (faz PATCH)
+ * dataCorte: Date, 'dd/mm/aaaa' ou 'aaaa-mm-dd'
+ * Pelo editor não dá pra passar argumento: use repararLeadsRemapeadosDry()/Real()
+ * com CONFIG.REPARO_DATA_CORTE preenchido.
+ */
+function repararLeadsRemapeados(modo, dataCorte) {
+  if (modo !== 'dry' && modo !== 'real') throw new Error("modo deve ser 'dry' ou 'real'");
+  var corte = parseDataCorte(dataCorte);
+  if (!corte) throw new Error('dataCorte inválida: ' + dataCorte);
+
+  Logger.log('=== REPARO (' + modo + ') — linhas com Data >= ' + Utilities.formatDate(corte, Session.getScriptTimeZone(), 'dd/MM/yyyy') + ' ===');
+  var porCelular = fetchLeadsPorCelular();
+
+  var abas = [
+    { nome: 'Sessão de Mapeamento', cols: CONFIG.SESSAO_MAPEAMENTO_COLUMNS, builder: buildLeadQualificacao,
+      obsAntiga: function (row) { return obsAntigaSessaoMapeamento(row, CONFIG.SESSAO_MAPEAMENTO_COLUMNS_ANTIGO); }, utm: false },
+    { nome: 'Formação', cols: CONFIG.FORMACAO_COLUMNS, builder: buildLeadFormacao,
+      obsAntiga: function (row) { return obsAntigaFormacao(row, CONFIG.FORMACAO_COLUMNS_ANTIGO); }, utm: true },
+  ];
+
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  abas.forEach(function (a) {
+    var sheet = ss.getSheetByName(a.nome);
+    if (!sheet) { Logger.log('Aba "' + a.nome + '" não encontrada — pulando.'); return; }
+    var lastRow = sheet.getLastRow();
+    if (lastRow < 2) return;
+
+    var c = { noCorte: 0, semData: 0, semCelular: 0, semMatch: 0, ambiguos: 0, atualizaveis: 0, obsPreservada: 0, patchOk: 0, patchErro: 0 };
+    var data = sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), 22)).getValues();
+
+    data.forEach(function (row) {
+      var d = parseDataCelula(row[a.cols.data - 1]);
+      if (!d) { c.semData++; return; }
+      if (d < corte) return;
+      c.noCorte++;
+
+      var lead = a.builder(row, a.cols, a.nome);
+      var cel = normalizarCelular(lead.celular);
+      if (!cel) { c.semCelular++; return; }
+      var matches = porCelular[cel] || [];
+      if (matches.length === 0) { c.semMatch++; return; }
+      if (matches.length > 1) { c.ambiguos++; return; }
+
+      var alvo = matches[0];
+      var patch = { profissao: lead.profissao, renda: lead.renda };
+      if (a.utm) {
+        patch.utm_campaign = lead.utm_campaign;
+        patch.utm_medium = lead.utm_medium;
+        patch.utm_content = lead.utm_content;
+        patch.utm_source = lead.utm_source;
+      }
+      var obsAtual = alvo.observacoes == null ? '' : String(alvo.observacoes);
+      if (obsAtual === '' || obsAtual === (a.obsAntiga(row) || '')) {
+        patch.observacoes = lead.observacoes;
+      } else {
+        c.obsPreservada++;
+      }
+      c.atualizaveis++;
+
+      if (modo === 'real') {
+        if (patchLead(alvo.id, patch)) c.patchOk++; else c.patchErro++;
+      }
+    });
+
+    Logger.log(a.nome + ': ' + c.noCorte + ' linhas no corte | ' + c.atualizaveis + ' leads atualizáveis'
+      + ' (obs preservada em ' + c.obsPreservada + ') | ' + c.semMatch + ' sem lead | ' + c.ambiguos + ' celular ambíguo | '
+      + c.semCelular + ' sem celular | ' + c.semData + ' linhas sem data válida (aba toda)'
+      + (modo === 'real' ? ' | PATCH ok ' + c.patchOk + ', erro ' + c.patchErro : ''));
+  });
+
+  Logger.log('=== REPARO (' + modo + ') CONCLUÍDO ===');
+}
+
+function repararLeadsRemapeadosDry() { repararComConfig('dry'); }
+function repararLeadsRemapeadosReal() { repararComConfig('real'); }
+function repararComConfig(modo) {
+  if (!CONFIG.REPARO_DATA_CORTE) { Logger.log('Preencha CONFIG.REPARO_DATA_CORTE (ex.: "17/11/2026") antes.'); return; }
+  repararLeadsRemapeados(modo, CONFIG.REPARO_DATA_CORTE);
+}
+
+function parseDataCorte(v) {
+  if (v instanceof Date) return isNaN(v.getTime()) ? null : v;
+  var s = String(v || '').trim();
+  var iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return new Date(+iso[1], +iso[2] - 1, +iso[3]);
+  return parseDataCelula(s);
+}
+
+/** observacoes exatamente como o buildLeadQualificacao antigo gerava (cabeçalho velho). */
+function obsAntigaSessaoMapeamento(row, cols) {
+  function get(colNum) { return colNum ? String(row[colNum - 1] || '').trim() : ''; }
+  var extras = {};
+  var chaves = ['faixaEtaria', 'decisaoFinanceira', 'desafio', 'tempoPadrao', 'jaFezDesenvolvimento',
+    'comoConheceu', 'tempoConhece', 'aulasAssistidas', 'jaEAluna', 'periodoPreferido'];
+  chaves.forEach(function (k) { if (cols[k] && get(cols[k])) extras[k] = get(cols[k]); });
+  return Object.keys(extras).length > 0 ? JSON.stringify(extras) : null;
+}
+
+/** observacoes exatamente como o buildLeadFormacao antigo gerava (cabeçalho velho). */
+function obsAntigaFormacao(row, cols) {
+  function get(colNum) { return colNum ? String(row[colNum - 1] || '').trim() : ''; }
+  var obsLines = [];
+  if (get(cols.desafio))      obsLines.push('Desafio: '           + get(cols.desafio));
+  if (get(cols.motivo))       obsLines.push('Motivo: '            + get(cols.motivo));
+  if (get(cols.jaParticipou)) obsLines.push('Já participou: '     + get(cols.jaParticipou));
+  if (get(cols.jaEAluna))     obsLines.push('Já é aluna: '        + get(cols.jaEAluna));
+  if (get(cols.tempoConhece)) obsLines.push('Tempo que conhece: ' + get(cols.tempoConhece));
+  if (get(cols.deOnde))       obsLines.push('De onde conhece: '   + get(cols.deOnde));
+  if (get(cols.origem2))      obsLines.push('ORIGEM2: '           + get(cols.origem2));
+  return obsLines.length > 0 ? obsLines.join('\n') : null;
+}
+
+/** Mapa celular normalizado → [{id, observacoes}] de todos os leads do Supabase. */
+function fetchLeadsPorCelular() {
+  var mapa = {};
+  var offset = 0;
+  var batch = 1000;
+  while (true) {
+    var url = CONFIG.SUPABASE.url + '/rest/v1/' + CONFIG.SUPABASE.table
+      + '?select=id,celular,observacoes&order=id.asc&limit=' + batch + '&offset=' + offset;
+    var resp = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: { 'apikey': CONFIG.SUPABASE.key, 'Authorization': 'Bearer ' + CONFIG.SUPABASE.key },
+      muteHttpExceptions: true,
+    });
+    if (resp.getResponseCode() !== 200) throw new Error('Falha ao ler leads: HTTP ' + resp.getResponseCode());
+    var rows = JSON.parse(resp.getContentText());
+    if (!rows || rows.length === 0) break;
+    rows.forEach(function (r) {
+      var cel = normalizarCelular(r.celular);
+      if (!cel) return;
+      (mapa[cel] = mapa[cel] || []).push({ id: r.id, observacoes: r.observacoes });
+    });
+    if (rows.length < batch) break;
+    offset += batch;
+  }
+  return mapa;
+}
+
+function patchLead(id, patch) {
+  var url = CONFIG.SUPABASE.url + '/rest/v1/' + CONFIG.SUPABASE.table + '?id=eq.' + encodeURIComponent(id);
+  try {
+    var resp = UrlFetchApp.fetch(url, {
+      method: 'patch',
+      contentType: 'application/json',
+      headers: {
+        'apikey': CONFIG.SUPABASE.key,
+        'Authorization': 'Bearer ' + CONFIG.SUPABASE.key,
+        'Prefer': 'return=minimal',
+      },
+      payload: JSON.stringify(patch),
+      muteHttpExceptions: true,
+    });
+    var code = resp.getResponseCode();
+    return code >= 200 && code < 300;
+  } catch (e) {
+    return false;
+  }
+}
 
 // ─── UTILITÁRIOS ─────────────────────────────────────────────────────
 function columnLetterToIndex(letters) {
@@ -462,6 +859,16 @@ function columnLetterToIndex(letters) {
     result = result * 26 + letters.toUpperCase().charCodeAt(i) - 64;
   }
   return result;
+}
+
+function columnIndexToLetter(n) {
+  var s = '';
+  while (n > 0) {
+    var m = (n - 1) % 26;
+    s = String.fromCharCode(65 + m) + s;
+    n = Math.floor((n - 1) / 26);
+  }
+  return s;
 }
 
 // ─── GERENCIAR TRIGGER ───────────────────────────────────────────────
@@ -522,17 +929,21 @@ function backfillLeads() {
 /**
  * Busca todos os celulares e e-mails já presentes na tabela do Supabase.
  * Usa paginação para suportar mais de 1 000 registros.
+ * phones/emails: valor cru (backfillSheet de Iscas/Respondi).
+ * phonesNorm/emailsNorm: celular normalizado e e-mail minúsculo (backfillSheetCom).
  */
 function fetchExistingContacts() {
   var phones = {};
   var emails = {};
+  var phonesNorm = {};
+  var emailsNorm = {};
   var count = 0;
   var offset = 0;
   var batch = 1000;
 
   while (true) {
     var url = CONFIG.SUPABASE.url + '/rest/v1/' + CONFIG.SUPABASE.table
-      + '?select=celular,email&limit=' + batch + '&offset=' + offset;
+      + '?select=celular,email&order=id.asc&limit=' + batch + '&offset=' + offset;
 
     var resp = UrlFetchApp.fetch(url, {
       method: 'get',
@@ -548,8 +959,15 @@ function fetchExistingContacts() {
     if (!rows || rows.length === 0) break;
 
     rows.forEach(function (r) {
-      if (r.celular) phones[r.celular.trim()] = true;
-      if (r.email) emails[r.email.trim()] = true;
+      if (r.celular) {
+        phones[String(r.celular).trim()] = true;
+        var n = normalizarCelular(r.celular);
+        if (n) phonesNorm[n] = true;
+      }
+      if (r.email) {
+        emails[String(r.email).trim()] = true;
+        emailsNorm[String(r.email).trim().toLowerCase()] = true;
+      }
       count++;
     });
 
@@ -557,7 +975,7 @@ function fetchExistingContacts() {
     offset += batch;
   }
 
-  return { phones: phones, emails: emails, count: count };
+  return { phones: phones, emails: emails, phonesNorm: phonesNorm, emailsNorm: emailsNorm, count: count };
 }
 
 /**
@@ -678,33 +1096,29 @@ function testConnection() {
 //
 //  6. LÓGICA DE FLAGS
 //     - TODOS os leads são enviados, independente do status na planilha
-//     - Após envio: coluna Q (Iscas) ou V (Respondi.app) recebe ✅
+//     - Flags: Iscas Q · Formação X · Sessão de Mapeamento V ·
+//       Webnário S · Sessão Individual AE
 //     - Em caso de erro: recebe ❌ (apague a flag para tentar novamente)
 //
-//  7. BACKFILL HISTÓRICO (executar UMA VEZ)
-//     Selecione "backfillLeads" → ▶ Executar
-//     Importa todos os leads históricos das abas Iscas e Respondi.app
-//     verificando duplicatas por celular/e-mail antes de inserir.
+//  7. BACKFILL HISTÓRICO (Iscas / Respondi.app)
+//     Selecione "backfillLeads" → ▶ Executar.
 //
 //  8. PAUSAR A SYNC
 //     Execute "deleteTimeTrigger" para remover o trigger.
 //
-//  9. SESSÃO DE MAPEAMENTO / WEBNÁRIO — ABAS NOVAS COM HISTÓRICO ACUMULADO
-//     Já integradas em syncLeads() (cobertura automática a cada 5 min).
-//     Sequência que foi seguida pra chegar até aqui (referência futura, caso
-//     precise integrar uma aba nova parecida):
-//       9.1. "previewSessaoMapeamento" → ▶ Executar — confere nos logs se o
-//            mapeamento de coluna saiu certo nas 5 primeiras linhas (não
-//            grava nada no Supabase).
-//       9.2. "previewWebnario" → ▶ Executar — mesma checagem pra Webnário.
-//       9.3. Confirmado que os dois preview saíram corretos, execute
-//            "backfillLeadsQualificacao" → ▶ Executar. Importa as linhas já
-//            acumuladas nas duas abas, usando a coluna Data de cada linha
-//            (nunca a data de hoje). Linha sem data válida é pulada e
-//            logada — não gravada com data errada.
-//       9.4. FEITO — backfill confirmado limpo por Muy; syncLeads() já
-//            chama processSheetQualificacao(...) pras duas abas. Cobertura
-//            contínua automática a cada 5 minutos, igual às outras abas.
-//            Não precisa repetir o backfillLeadsQualificacao().
+//  9. CABEÇALHO NOVO — FORMAÇÃO / SESSÃO DE MAPEAMENTO / SESSÃO INDIVIDUAL
+//     Ordem sugerida:
+//       9.1. "deleteTimeTrigger" (evita o trigger rodar no meio do processo)
+//       9.2. "diagnosticoAbas" — confere cabeçalhos e contagem de flags
+//       9.3. "migrarFlags" — copia ✅/❌ de T→V (Sessão) e U→X (Formação)
+//            e libera as duas abas no syncLeads()
+//       9.4. "previewSessaoMapeamento" / "previewFormacao" /
+//            "previewSessaoIndividual" — confere as 3 últimas linhas
+//       9.5. "backfillFormacao" / "backfillSessaoIndividual" — linhas sem ✅
+//            entram com a data da coluna Data
+//       9.6. Preencher CONFIG.REPARO_DATA_CORTE → "repararLeadsRemapeadosDry";
+//            conferidas as contagens → "repararLeadsRemapeadosReal"
+//       9.7. "createTimeTrigger"
+//     Sessão Individual ainda NÃO está no syncLeads().
 //
 // ============================================================
