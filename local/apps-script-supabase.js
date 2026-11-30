@@ -347,6 +347,11 @@ function textoComparavel(s) {
   return String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
 
+/** Instagram para dedup: minúsculo, sem @, sem espaços. */
+function normalizarInstagram(v) {
+  return String(v === null || v === undefined ? '' : v).toLowerCase().replace(/@/g, '').replace(/\s+/g, '');
+}
+
 /** Se o instagram parece e-mail e o e-mail está vazio, move pro e-mail. */
 function ajustarContato(lead) {
   if (!lead.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(lead.instagram || '')) {
@@ -624,7 +629,7 @@ function backfillSessaoIndividual() {
   Logger.log('=== BACKFILL SESSÃO INDIVIDUAL INICIADO ===');
   var existing = fetchExistingContacts();
   Logger.log('Contatos já no Supabase: ' + existing.count);
-  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing);
+  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing, false, true);
   Logger.log('=== BACKFILL SESSÃO INDIVIDUAL CONCLUÍDO ===');
 }
 
@@ -637,7 +642,7 @@ function backfillSessaoIndividualDry() {
   Logger.log('=== BACKFILL SESSÃO INDIVIDUAL (dry) INICIADO ===');
   var existing = fetchExistingContacts();
   Logger.log('Contatos já no Supabase: ' + existing.count);
-  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing, true);
+  backfillSheetCom(buildLeadQualificacao, 'Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', existing, true, true);
   Logger.log('=== BACKFILL SESSÃO INDIVIDUAL (dry) CONCLUÍDO ===');
 }
 
@@ -683,8 +688,12 @@ function backfillAbasNovasDry() {
  *  - dedup por celular normalizado ou e-mail (minúsculo) contra o Supabase
  *    e contra as linhas já inseridas nesta execução
  * dry=true: não grava nada; loga só contagens por tipo de flag.
+ * permitirSoInstagram=true (só Sessão Individual): linha sem celular e sem
+ *   e-mail mas com Instagram é importada; dedup dessas linhas por Instagram
+ *   normalizado contra o Supabase e contra a própria execução. Sem nenhum dos
+ *   três continua "sem contato".
  */
-function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dry) {
+function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dry, permitirSoInstagram) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheet = ss.getSheetByName(sheetName);
   if (!sheet) {
@@ -699,8 +708,11 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
   var inserted = 0, jaFlag = 0, duplicados = 0, semContato = 0, semData = 0, erros = 0;
   // Contagens do modo dry, por tipo de flag
   var dc = {};
-  ['❌', 'vazia', 'outro'].forEach(function (k) { dc[k] = { total: 0, inseririam: 0, jaExistem: 0, semData: 0, semContato: 0 }; });
+  ['❌', 'vazia', 'outro'].forEach(function (k) { dc[k] = { total: 0, inseririam: 0, jaExistem: 0, semData: 0, semContato: 0, soIgInseririam: 0, soIgJaExiste: 0 }; });
   var semContatoAbaToda = 0;   // dry: linhas sem celular nem e-mail, qualquer flag/data
+  var semNadaAbaToda = 0;      // dry + permitirSoInstagram: nem celular, nem e-mail, nem Instagram
+  var soInstagramInseridos = 0, soInstagramDuplicados = 0;
+  if (permitirSoInstagram && !existing.instagramsNorm) existing.instagramsNorm = {};
 
   var data = sheet.getRange(2, 1, lastRow - 1, flagColIdx).getValues();
 
@@ -708,7 +720,10 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
     var rowNumber = i + 2;
     if (dry) {
       var l0 = builder(row, cols, fonte);
-      if (!normalizarCelular(l0.celular) && !String(l0.email || '').trim()) semContatoAbaToda++;
+      if (!normalizarCelular(l0.celular) && !String(l0.email || '').trim()) {
+        semContatoAbaToda++;
+        if (permitirSoInstagram && !normalizarInstagram(l0.instagram)) semNadaAbaToda++;
+      }
     }
     var flag = String(row[flagColIdx - 1]).trim();
     if (flag === CONFIG.FLAG_OK) { jaFlag++; return; }
@@ -727,18 +742,27 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
     var cel = normalizarCelular(lead.celular);
     var email = String(lead.email || '').trim().toLowerCase();
 
-    if (!cel && !email) { if (t) t.semContato++; else semContato++; return; }
+    // Só Instagram: linha sem celular e sem e-mail, com Instagram, e a aba permite
+    var ig = '';
+    if (!cel && !email && permitirSoInstagram) ig = normalizarInstagram(lead.instagram);
 
-    if ((cel && existing.phonesNorm[cel]) || (email && existing.emailsNorm[email])) {
-      if (t) { t.jaExistem++; return; }
+    if (!cel && !email && !ig) { if (t) t.semContato++; else semContato++; return; }
+
+    var duplicado = ig
+      ? !!existing.instagramsNorm[ig]
+      : ((cel && existing.phonesNorm[cel]) || (email && existing.emailsNorm[email]));
+    if (duplicado) {
+      if (t) { t.jaExistem++; if (ig) t.soIgJaExiste++; return; }
       sheet.getRange(rowNumber, flagColIdx).setValue(CONFIG.FLAG_OK);
       duplicados++;
+      if (ig) soInstagramDuplicados++;
       return;
     }
 
     if (t) {
       // conta como inserida e reserva o contato, igual à execução real
       t.inseririam++;
+      if (ig) { t.soIgInseririam++; existing.instagramsNorm[ig] = true; }
       if (cel) existing.phonesNorm[cel] = true;
       if (email) existing.emailsNorm[email] = true;
       return;
@@ -755,6 +779,7 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
     if (success) {
       if (cel) existing.phonesNorm[cel] = true;
       if (email) existing.emailsNorm[email] = true;
+      if (ig) { existing.instagramsNorm[ig] = true; soInstagramInseridos++; }
       inserted++;
     } else {
       erros++;
@@ -763,17 +788,24 @@ function backfillSheetCom(builder, sheetName, cols, flagCol, fonte, existing, dr
 
   if (dry) {
     Logger.log(sheetName + ' (dry, flag ' + flagCol + '): ' + jaFlag + ' já com ✅ (ignoradas) | '
-      + semContatoAbaToda + ' linhas sem celular nem e-mail na aba toda (qualquer flag/data)');
+      + semContatoAbaToda + ' linhas sem celular nem e-mail na aba toda (qualquer flag/data)'
+      + (permitirSoInstagram ? ', das quais ' + semNadaAbaToda + ' também sem Instagram' : ''));
     ['❌', 'vazia', 'outro'].forEach(function (k) {
       var x = dc[k];
       Logger.log('   flag ' + k + ': ' + x.total + ' linhas | ' + x.inseririam + ' seriam inseridas | '
         + x.jaExistem + ' puladas por já existirem no Supabase | ' + x.semData + ' sem data | ' + x.semContato + ' sem contato');
     });
+    if (permitirSoInstagram) {
+      var igIns = 0, igDup = 0;
+      ['❌', 'vazia', 'outro'].forEach(function (k) { igIns += dc[k].soIgInseririam; igDup += dc[k].soIgJaExiste; });
+      Logger.log('   só Instagram (já incluídas acima): ' + igIns + ' entrariam | ' + igDup + ' puladas por Instagram já existente');
+    }
     return;
   }
 
   Logger.log(sheetName + ': ' + inserted + ' inseridos | ' + duplicados + ' já no Supabase (flag ✅) | '
-    + jaFlag + ' já com ✅ | ' + semData + ' sem data válida | ' + semContato + ' sem celular/e-mail | ' + erros + ' erros');
+    + jaFlag + ' já com ✅ | ' + semData + ' sem data válida | ' + semContato + ' sem contato | ' + erros + ' erros'
+    + (permitirSoInstagram ? ' | só Instagram: ' + soInstagramInseridos + ' inseridos, ' + soInstagramDuplicados + ' já existentes' : ''));
 }
 
 // ─── PREVIEW (não grava nada) ────────────────────────────────────────
@@ -1117,19 +1149,21 @@ function backfillLeadsDry() {
  * Usa paginação para suportar mais de 1 000 registros.
  * phones/emails: valor cru (não usados pelos backfills atuais; mantidos por compatibilidade).
  * phonesNorm/emailsNorm: celular normalizado e e-mail minúsculo + trim (todos os backfills).
+ * instagramsNorm: Instagram normalizado (só Sessão Individual, linhas só com Instagram).
  */
 function fetchExistingContacts() {
   var phones = {};
   var emails = {};
   var phonesNorm = {};
   var emailsNorm = {};
+  var instagramsNorm = {};
   var count = 0;
   var offset = 0;
   var batch = 1000;
 
   while (true) {
     var url = CONFIG.SUPABASE.url + '/rest/v1/' + CONFIG.SUPABASE.table
-      + '?select=celular,email&order=id.asc&limit=' + batch + '&offset=' + offset;
+      + '?select=celular,email,instagram&order=id.asc&limit=' + batch + '&offset=' + offset;
 
     var resp = UrlFetchApp.fetch(url, {
       method: 'get',
@@ -1154,6 +1188,8 @@ function fetchExistingContacts() {
         emails[String(r.email).trim()] = true;
         emailsNorm[String(r.email).trim().toLowerCase()] = true;
       }
+      var ig = normalizarInstagram(r.instagram);
+      if (ig) instagramsNorm[ig] = true;
       count++;
     });
 
@@ -1161,7 +1197,7 @@ function fetchExistingContacts() {
     offset += batch;
   }
 
-  return { phones: phones, emails: emails, phonesNorm: phonesNorm, emailsNorm: emailsNorm, count: count };
+  return { phones: phones, emails: emails, phonesNorm: phonesNorm, emailsNorm: emailsNorm, instagramsNorm: instagramsNorm, count: count };
 }
 
 /**
