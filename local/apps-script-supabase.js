@@ -141,8 +141,7 @@ var CONFIG = {
 /**
  * Função principal — executada pelo trigger de 5 minutos.
  * Varre as abas e envia leads novos ao Supabase.
- * Respondi.app removida. Sessão Individual ainda NÃO entra aqui
- * (usar backfillSessaoIndividual() manualmente).
+ * Respondi.app removida. Sessão Individual entra depois do Webnário.
  */
 function syncLeads() {
   processSheet('Iscas', CONFIG.ISCAS_COLUMNS, CONFIG.FLAG_COLUMN_ISCAS, 'Iscas', CONFIG.START_ROW_ISCAS);
@@ -155,6 +154,7 @@ function syncLeads() {
   }
 
   processSheetQualificacao('Webnário', CONFIG.WEBNARIO_COLUMNS, CONFIG.FLAG_COLUMN_WEBNARIO, 'Webnário', CONFIG.START_ROW_WEBNARIO);
+  processSheetQualificacao('Sessão Individual', CONFIG.SESSAO_INDIVIDUAL_COLUMNS, CONFIG.FLAG_COLUMN_SESSAO_INDIVIDUAL, 'Sessão Individual', CONFIG.START_ROW_SESSAO_INDIVIDUAL);
 }
 
 function flagsMigradas() {
@@ -1372,6 +1372,7 @@ function testConnection() {
 //            CONFIG.REPARO_CORTE_FORMACAO → "repararLeadsRemapeadosDry";
 //            conferidas as contagens → "repararLeadsRemapeadosReal"
 //       9.7. "createTimeTrigger"
-//     Sessão Individual ainda NÃO está no syncLeads().
+//     Sessão Individual está no syncLeads() (depois do Webnário) — rodar
+//     o backfill dela (9.5) antes do 9.7.
 //
 // ============================================================
