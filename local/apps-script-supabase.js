@@ -125,8 +125,8 @@ var CONFIG = {
   // Datas de corte (por aba) para repararLeadsRemapeadosDry()/Real() — preencher
   // antes de rodar, ex.: '17/11/2026'. Enquanto qualquer uma for null, os dois
   // wrappers recusam rodar.
-  REPARO_CORTE_SESSAO_MAPEAMENTO: null,
-  REPARO_CORTE_FORMACAO: null,
+  REPARO_CORTE_SESSAO_MAPEAMENTO: '17/11/2026',
+  REPARO_CORTE_FORMACAO: '26/11/2026',
 
   // Propriedade do script gravada por migrarFlags(). Enquanto não existir,
   // syncLeads() NÃO processa Formação nem Sessão de Mapeamento (a coluna de
